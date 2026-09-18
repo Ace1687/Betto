@@ -10,6 +10,8 @@ class Config:
     data_dir: Path = DATA_DIR
     max_context: int = 8
     stream: bool = True
+    timeout: int = 120
+    theme: str = "light"  # "light" | "dark"
     system_prompt: str = (
         "You are Betto, a concise AI assistant. "
         "Be direct and brief. No filler. No pleasantries."

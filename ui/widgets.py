@@ -1,0 +1,252 @@
+"""Custom widgets: chat bubbles, the typing indicator, and sidebar rows."""
+
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
+from PyQt6.QtWidgets import (
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ui import icons
+from ui.theme import RADIUS, SPACE, TYPE, Palette
+
+
+class ChatBubble(QWidget):
+    """One message. Paints its own rounded background so user bubbles can
+    carry a gradient, which a plain stylesheet can't do per-instance."""
+
+    def __init__(self, text: str, role: str, palette: Palette, parent=None):
+        super().__init__(parent)
+        self.role = role
+        self.palette_ = palette
+        self._radius = RADIUS["lg"]
+
+        self.label = QLabel(text)
+        self.label.setWordWrap(True)
+        self.label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.label.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
+        if role == "system":
+            # A note about the app, not something anyone said — lighter and centred.
+            self._radius = RADIUS["md"]
+            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        layout = QVBoxLayout(self)
+        pad = (14, 9, 14, 10) if role == "system" else (16, 11, 16, 12)
+        layout.setContentsMargins(*pad)
+        layout.addWidget(self.label)
+
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
+        self.apply_palette(palette)
+
+        if role == "assistant":
+            shadow = QGraphicsDropShadowEffect(self)
+            shadow.setBlurRadius(18)
+            shadow.setOffset(0, 3)
+            shadow.setColor(QColor(0, 0, 0, palette.shadow_alpha))
+            self.setGraphicsEffect(shadow)
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        if self.role == "user":
+            fg, size = p.on_user_bubble, TYPE["body"]
+        elif self.role == "system":
+            fg, size = p.text_muted, TYPE["small"]
+        else:
+            fg, size = p.text, TYPE["body"]
+        self.label.setStyleSheet(
+            f"color: {fg}; background: transparent; font-size: {size}px;"
+        )
+        self.update()
+
+    def set_text(self, text: str) -> None:
+        self.label.setText(text)
+        self.updateGeometry()
+
+    def text(self) -> str:
+        return self.label.text()
+
+    def paintEvent(self, event):
+        p = self.palette_
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+
+        if self.role == "user":
+            grad = QLinearGradient(
+                QPointF(rect.left(), rect.top()), QPointF(rect.right(), rect.bottom())
+            )
+            grad.setColorAt(0.0, QColor(p.user_bubble_a))
+            grad.setColorAt(1.0, QColor(p.user_bubble_b))
+            painter.fillPath(path, grad)
+        elif self.role == "system":
+            painter.fillPath(path, QColor(p.surface_alt))
+            painter.setPen(QColor(p.border))
+            painter.drawPath(path)
+        else:
+            painter.fillPath(path, QColor(p.surface))
+            painter.setPen(QColor(p.border))
+            painter.drawPath(path)
+        painter.end()
+
+
+class MessageRow(QWidget):
+    """Aligns a bubble left (assistant) or right (user) with a max width."""
+
+    def __init__(self, bubble: ChatBubble, role: str, parent=None):
+        super().__init__(parent)
+        self.bubble = bubble
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        if role == "user":
+            layout.addStretch(1)
+            layout.addWidget(bubble, 0)
+        elif role == "system":
+            layout.addStretch(1)
+            layout.addWidget(bubble, 0)
+            layout.addStretch(1)
+        else:
+            layout.addWidget(bubble, 0)
+            layout.addStretch(1)
+
+    def resizeEvent(self, event):
+        # Cap line length so long answers stay readable; system notes sit narrower.
+        share = 0.56 if self.bubble.role == "system" else 0.72
+        self.bubble.setMaximumWidth(max(260, int(self.width() * share)))
+        super().resizeEvent(event)
+
+
+class TypingIndicator(QWidget):
+    """Three pulsing dots shown between send and the first token.
+
+    This is the 'don't leave the UI frozen' requirement — it appears instantly
+    so there is never a dead moment, and is replaced the moment text streams in.
+    """
+
+    def __init__(self, palette: Palette, parent=None):
+        super().__init__(parent)
+        self.palette_ = palette
+        self._phase = 0
+        self.setFixedSize(66, 34)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._reduced_motion = False
+
+    def set_reduced_motion(self, reduced: bool) -> None:
+        self._reduced_motion = reduced
+
+    def start(self) -> None:
+        if not self._reduced_motion:
+            self._timer.start(220)
+        self.show()
+
+    def stop(self) -> None:
+        self._timer.stop()
+        self.hide()
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        self.update()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 1) % 3
+        self.update()
+
+    def paintEvent(self, event):
+        p = self.palette_
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, RADIUS["lg"], RADIUS["lg"])
+        painter.fillPath(path, QColor(p.surface))
+        painter.setPen(QColor(p.border))
+        painter.drawPath(path)
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i in range(3):
+            active = self._reduced_motion or i == self._phase
+            color = QColor(p.primary if active else p.border_strong)
+            r = 4.4 if active else 3.4
+            cx = 20 + i * 13
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(cx, self.height() / 2), r, r)
+        painter.end()
+
+
+class ListRow(QWidget):
+    """A task or memory line in the sidebar, with an inline action button."""
+
+    actioned = pyqtSignal(int)
+    removed = pyqtSignal(int)
+
+    def __init__(
+        self,
+        item_id: int,
+        text: str,
+        palette: Palette,
+        kind: str = "task",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.item_id = item_id
+        self.kind = kind
+        self.palette_ = palette
+
+        self.label = QLabel(text)
+        self.label.setWordWrap(True)
+        self.label.setStyleSheet(f"color: {palette.text}; font-size: {TYPE['small']}px;")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 7, 7, 7)
+        layout.setSpacing(SPACE["sm"])
+
+        if kind == "task":
+            self.done_btn = QPushButton()
+            self.done_btn.setObjectName("iconBtn")
+            self.done_btn.setIcon(icons.icon("check", palette.success, 15))
+            self.done_btn.setFixedSize(26, 26)
+            self.done_btn.setToolTip("Mark done")
+            self.done_btn.setAccessibleName(f"Mark task {item_id} done")
+            self.done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.done_btn.clicked.connect(lambda: self.actioned.emit(self.item_id))
+            layout.addWidget(self.done_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        layout.addWidget(self.label, 1)
+
+        self.del_btn = QPushButton()
+        self.del_btn.setObjectName("iconBtn")
+        self.del_btn.setIcon(icons.icon("trash", palette.text_faint, 15))
+        self.del_btn.setFixedSize(26, 26)
+        self.del_btn.setToolTip("Delete")
+        self.del_btn.setAccessibleName(f"Delete {kind} {item_id}")
+        self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.del_btn.clicked.connect(lambda: self.removed.emit(self.item_id))
+        layout.addWidget(self.del_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+    def paintEvent(self, event):
+        p = self.palette_
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
+        painter.fillPath(path, QColor(p.surface))
+        painter.setPen(QColor(p.border))
+        painter.drawPath(path)
+        painter.end()
