@@ -25,6 +25,7 @@ class ChatBubble(QWidget):
         self.role = role
         self.palette_ = palette
         self._radius = RADIUS["lg"]
+        self._cap = 600  # replaced by the row's resizeEvent on first layout
 
         self.label = QLabel(text)
         self.label.setWordWrap(True)
@@ -70,10 +71,35 @@ class ChatBubble(QWidget):
 
     def set_text(self, text: str) -> None:
         self.label.setText(text)
-        self.updateGeometry()
+        self.fit(self._cap)
 
     def text(self) -> str:
         return self.label.text()
+
+    # ── sizing ───────────────────────────────────────────────────────────
+    #
+    # A word-wrapped QLabel reports a poor width hint, so a layout hands it
+    # far less room than is available and the text wraps early. Rather than
+    # fight the hint, pin the label to an explicit width: short messages get
+    # a narrow bubble, long ones run to the cap, and the wrapped height then
+    # comes out right on its own.
+
+    def fit(self, cap: int) -> None:
+        """Size the bubble to its text, never wider than `cap`."""
+        self._cap = cap
+        m = self.layout().contentsMargins()
+        pad_w = m.left() + m.right()
+
+        fm = self.label.fontMetrics()
+        natural = max(
+            (fm.horizontalAdvance(line) for line in self.label.text().split("\n")),
+            default=0,
+        )
+        # +2px guards against the advance rounding a hair under what wrapping needs
+        inner = max(1, min(natural + 2, cap - pad_w))
+        self.label.setFixedWidth(inner)
+        self.setFixedWidth(inner + pad_w)
+        self.updateGeometry()
 
     def paintEvent(self, event):
         p = self.palette_
@@ -123,11 +149,25 @@ class MessageRow(QWidget):
             layout.addWidget(bubble, 0)
             layout.addStretch(1)
 
-    def resizeEvent(self, event):
-        # Cap line length so long answers stay readable; system notes sit narrower.
-        share = 0.56 if self.bubble.role == "system" else 0.72
-        self.bubble.setMaximumWidth(max(260, int(self.width() * share)))
-        super().resizeEvent(event)
+    # Comfortable line length. Prose is easiest to read at roughly 45-75
+    # characters; past that the eye loses its place returning to the next line.
+    MAX_CHARS = 78
+    SYSTEM_CHARS = 62
+
+    def fit_to(self, available: int) -> None:
+        """Size the bubble against the transcript's available width.
+
+        Driven by the window rather than this row's own resizeEvent: fitting
+        changes the row's width, which would re-trigger its own resize and
+        settle on a stale, too-narrow cap.
+        """
+        bubble = self.bubble
+        fm = bubble.label.fontMetrics()
+        # "0" is a representative average-width glyph in most proportional faces.
+        ch = fm.horizontalAdvance("0") or 8
+        limit = self.SYSTEM_CHARS if bubble.role == "system" else self.MAX_CHARS
+        share = 0.62 if bubble.role == "system" else 0.82
+        bubble.fit(max(200, min(ch * limit, int(available * share))))
 
 
 class TypingIndicator(QWidget):

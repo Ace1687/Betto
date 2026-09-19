@@ -370,8 +370,25 @@ class BettoWindow(QWidget):
         row = MessageRow(bubble, role)
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
+        row.fit_to(self._available_width())
         QTimer.singleShot(10, self.scroll_to_bottom)
         return bubble
+
+    def _available_width(self) -> int:
+        m = self.transcript_layout.contentsMargins()
+        return max(240, self.scroll.viewport().width() - m.left() - m.right())
+
+    def relayout_bubbles(self) -> None:
+        """Re-fit every bubble to the current transcript width."""
+        available = self._available_width()
+        for i in range(self.transcript_layout.count()):
+            row = self.transcript_layout.itemAt(i).widget()
+            if isinstance(row, MessageRow):
+                row.fit_to(available)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout_bubbles()
 
     def scroll_to_bottom(self) -> None:
         bar = self.scroll.verticalScrollBar()
