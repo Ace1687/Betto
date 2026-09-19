@@ -12,6 +12,8 @@ from brains import llm, router, selector
 from config import config
 from memory.store import MemoryStore
 from tasks.manager import TaskManager
+import tools.registry  # noqa: F401 — side-effect: registers built-in tools
+from tools.registry import get as get_tool
 from web.search import format_results, search
 
 
@@ -69,10 +71,12 @@ class Engine:
         lower = text.lower()
 
         if any(k in lower for k in ("add", "create", "new")):
+            # Strip from the original, not the lowercased copy, or "L13"
+            # comes back as "l13".
             title = re.sub(
-                r"\b(add|create|new)\b.*?\btask\b", "", lower, flags=re.I
+                r"\b(add|create|new)\b.*?\btask\b", "", text, flags=re.I
             ).strip()
-            title = title or re.sub(r"\b(add|create|new)\b", "", lower).strip()
+            title = title or re.sub(r"\b(add|create|new)\b", "", text, flags=re.I).strip()
             if not title:
                 return "Specify the task title."
             t = self.tasks.add(title)
@@ -130,11 +134,34 @@ class Engine:
 
         return "Try: remember <info> | recall <topic> | forget <id>"
 
+    def handle_tool(self, text: str) -> str:
+        """Shell requests.
+
+        Running a command parsed out of prose is a foot-gun — "delete the old
+        build" is not something to hand to a shell on a guess. Execution stays
+        explicit via /run; this just shows what would run.
+        """
+        command = re.sub(
+            r"^.*?\b(run|execute)\b\s*(the\s+)?(command|shell)?\s*", "", text, flags=re.I
+        ).strip()
+        if text.strip().startswith("/run "):
+            tool = get_tool("shell")
+            return tool.run(command=text.strip()[5:]) if tool else "Shell tool unavailable."
+        if not command:
+            return "Use /run <command> to execute something."
+        return (
+            f"I don't run commands parsed from a sentence — too easy to get wrong.\n"
+            f"Send this instead:\n\n    /run {command}"
+        )
+
     def handle_instant(self, intent: str, text: str) -> str:
         if intent == "task":
             return self.handle_task(text)
         if intent == "memory":
             return self.handle_memory(text)
+        if intent == "tool":
+            return self.handle_tool(text)
+        # Unknown intent — answer it as conversation rather than saying nothing.
         return ""
 
     # ── streaming intents ────────────────────────────────────────────────
