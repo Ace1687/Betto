@@ -6,6 +6,20 @@ import requests
 from config import config
 
 
+def _payload(messages: list[dict], stream: bool) -> dict:
+    """Request body with this machine's runtime tuning applied."""
+    return {
+        "model": config.model,
+        "prompt": build_prompt(messages),
+        "stream": stream,
+        "keep_alive": config.keep_alive,
+        "options": {
+            "num_ctx": config.num_ctx,
+            "num_thread": config.num_thread,
+        },
+    }
+
+
 def chat(messages: list[dict], stream: bool | None = None) -> str:
     """Return the full response text. Blocking."""
     if stream is None:
@@ -16,7 +30,7 @@ def chat(messages: list[dict], stream: bool | None = None) -> str:
 
     r = requests.post(
         f"{config.ollama_url}/api/generate",
-        json={"model": config.model, "prompt": build_prompt(messages), "stream": False},
+        json=_payload(messages, False),
         timeout=config.timeout,
     )
     r.raise_for_status()
@@ -31,17 +45,20 @@ def stream_chat(messages: list[dict]) -> Iterator[str]:
     """
     with requests.post(
         f"{config.ollama_url}/api/generate",
-        json={"model": config.model, "prompt": build_prompt(messages), "stream": True},
+        json=_payload(messages, True),
         timeout=config.timeout,
         stream=True,
     ) as r:
         r.raise_for_status()
-        for line in r.iter_lines(decode_unicode=True):
-            if not line:
+        # Decode explicitly as UTF-8. requests guesses ISO-8859-1 for responses
+        # without a charset, which mangles em-dashes, curly quotes and any
+        # non-Latin text (Arabic, for one) into replacement characters.
+        for raw in r.iter_lines():
+            if not raw:
                 continue
             try:
-                chunk = json.loads(line)
-            except json.JSONDecodeError:
+                chunk = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
             fragment = chunk.get("response", "")
             if fragment:

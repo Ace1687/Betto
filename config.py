@@ -5,16 +5,33 @@ DATA_DIR = Path.home() / ".betto"
 
 @dataclass
 class Config:
-    # A capable general model by default. A 1B model is fast but refuses or
-    # fumbles anything substantial — which reads as "the assistant is dumb"
-    # when it's really just undersized.
-    model: str = "qwen2.5:7b"
+    # Measured on this machine (CPU-only, see the note on num_thread below):
+    #   llama3.2:1b        31.6 tok/s   fast, but refuses/fumbles real requests
+    #   qwen3.5:4b-q4_K_M  10.8 tok/s   best balance — the default
+    #   qwen2.5:7b          7.5 tok/s   noticeably sluggish to read
+    model: str = "qwen3.5:4b-q4_K_M"
     ollama_url: str = "http://localhost:11434"
     data_dir: Path = DATA_DIR
     max_context: int = 8
     stream: bool = True
-    timeout: int = 120
+    # Generous: on CPU-only inference a long answer (a full HTML page, say)
+    # can take minutes. Streaming makes this a per-chunk limit, not a total.
+    timeout: int = 600
     theme: str = "light"  # "light" | "dark"
+
+    # ── runtime tuning for this machine ──────────────────────────────────
+    # Core Ultra 5 125H, Arc iGPU, 15.5 GB shared RAM (no dedicated VRAM).
+    #
+    # num_ctx: context is the quietest RAM killer on a shared-memory iGPU —
+    #   the KV cache grows with it. 4096 regardless of what a model card
+    #   advertises.
+    # keep_alive: unload after this idle period to give the RAM back.
+    # num_thread: 4 P-cores only. This CPU is 4 P + 8 E + 2 LP-E = 18 logical,
+    #   but llama.cpp syncs to the slowest thread, so including E-cores makes
+    #   it slower, not faster. Only matters on a CPU fallback path.
+    num_ctx: int = 4096
+    keep_alive: str = "5m"
+    num_thread: int = 4
     system_prompt: str = (
         "You are Betto, Abdulaziz's personal assistant. He is a computing "
         "student who builds things: software, robotics, 3D printing.\n\n"

@@ -1,6 +1,14 @@
 import sys
 from typing import Iterator
 
+# The Windows console defaults to cp1252, which raises UnicodeEncodeError on
+# Arabic, em-dashes and most non-Latin output — crashing the CLI mid-reply.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):  # not a reconfigurable stream
+        pass
+
 CYAN  = "\033[36m"
 YELLOW= "\033[33m"
 RED   = "\033[31m"

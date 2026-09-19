@@ -129,25 +129,51 @@ class ChatBubble(QWidget):
 
 
 class MessageRow(QWidget):
-    """Aligns a bubble left (assistant) or right (user) with a max width."""
+    """Aligns a bubble left (assistant) or right (user) with a max width.
+
+    Assistant rows carry a small attribution line naming which brain
+    answered. Without it, a quality drop from a fallback model is
+    indistinguishable from the app getting worse.
+    """
 
     def __init__(self, bubble: ChatBubble, role: str, parent=None):
         super().__init__(parent)
         self.bubble = bubble
+        self.source_label: QLabel | None = None
+
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(3)
+        column.addWidget(bubble)
+
+        if role == "assistant":
+            self.source_label = QLabel("")
+            self.source_label.setObjectName("attribution")
+            self.source_label.setContentsMargins(6, 0, 0, 0)
+            self.source_label.hide()
+            column.addWidget(self.source_label)
+
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
         if role == "user":
             layout.addStretch(1)
-            layout.addWidget(bubble, 0)
+            layout.addLayout(column, 0)
         elif role == "system":
             layout.addStretch(1)
-            layout.addWidget(bubble, 0)
+            layout.addLayout(column, 0)
             layout.addStretch(1)
         else:
-            layout.addWidget(bubble, 0)
+            layout.addLayout(column, 0)
             layout.addStretch(1)
+
+    def set_source(self, name: str, local: bool = True) -> None:
+        """Name the brain that produced this reply."""
+        if self.source_label is None:
+            return
+        self.source_label.setText(f"{'local' if local else 'cloud'} · {name}")
+        self.source_label.show()
 
     # Comfortable line length. Prose is easiest to read at roughly 45-75
     # characters; past that the eye loses its place returning to the next line.

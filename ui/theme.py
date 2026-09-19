@@ -185,6 +185,13 @@ QLabel#emptyHint {{
     font-size: {TYPE['small']}px;
     font-style: italic;
 }}
+
+/* which brain answered — quiet, but always there */
+QLabel#attribution {{
+    color: {p.text_faint};
+    font-size: {TYPE['tiny']}px;
+    font-family: {FONT_MONO};
+}}
 QWidget#listCard {{
     background: {p.surface};
     border: 1px solid {p.border};

@@ -368,6 +368,7 @@ class BettoWindow(QWidget):
     def add_message(self, text: str, role: str) -> ChatBubble:
         bubble = ChatBubble(text, role, self.palette_)
         row = MessageRow(bubble, role)
+        bubble.row = row
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
         row.fit_to(self._available_width())
@@ -485,6 +486,9 @@ class BettoWindow(QWidget):
             self.typing_row.hide()
             self.set_status("Replying", "thinking")
             self.active_bubble = self.add_message("", "assistant")
+            # Local until a cloud brain exists; the flag is already threaded
+            # through so a fallback only has to pass local=False.
+            self.active_bubble.row.set_source(config.model, local=True)
         self._buffer += token
         self.active_bubble.set_text(self._buffer)
         bar = self.scroll.verticalScrollBar()
