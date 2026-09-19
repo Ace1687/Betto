@@ -29,9 +29,10 @@ from PyQt6.QtWidgets import (
 from brains import llm
 from brains.engine import Engine
 from config import config
+from memory.chats import ChatStore
 from ui import icons
 from ui.theme import PALETTES, SPACE, stylesheet
-from ui.widgets import ChatBubble, ListRow, MessageRow, TypingIndicator
+from ui.widgets import ChatBubble, ChatRow, ListRow, MessageRow, TypingIndicator
 
 AUTO_LABEL = "Auto"
 
@@ -44,19 +45,40 @@ WELCOME = (
 )
 
 
-class ReplyWorker(QObject):
-    """Runs one model reply on a background thread."""
+class BackendProbe(QObject):
+    """Asks Ollama what it has, off the UI thread.
 
+    These are HTTP calls with multi-second timeouts. On the UI thread they
+    froze the window for ~5s at startup, before the user had typed anything.
+    """
+
+    done = pyqtSignal(bool, list, str)  # available, models, resolved
+
+    def run(self) -> None:
+        available = llm.is_available()
+        models = llm.list_models(refresh=True) if available else []
+        resolved = llm.resolve_model() or "" if available else ""
+        self.done.emit(available, models, resolved)
+
+
+class ChatWorker(QObject):
+    """Runs the whole turn — routing and reply — off the UI thread.
+
+    Classification is itself a model call and can take several seconds. Doing
+    it on the UI thread froze the window before a reply even started, which is
+    most of what made the app feel sluggish.
+    """
+
+    planned = pyqtSignal(object)
+    instant = pyqtSignal(str)
     token = pyqtSignal(str)
     finished = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, engine: Engine, intent: str, text: str, model: str | None = None):
+    def __init__(self, engine: Engine, text: str):
         super().__init__()
         self.engine = engine
-        self.intent = intent
         self.text = text
-        self.model = model
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -64,7 +86,15 @@ class ReplyWorker(QObject):
 
     def run(self) -> None:
         try:
-            for tok in self.engine.stream_reply(self.intent, self.text, self.model):
+            plan = self.engine.plan(self.text)
+            self.planned.emit(plan)
+
+            if not plan.streams:
+                self.instant.emit(self.engine.handle_instant(plan.intent, self.text))
+                self.finished.emit()
+                return
+
+            for tok in self.engine.stream_reply(plan.intent, self.text, plan.model):
                 if self._cancelled:
                     break
                 self.token.emit(tok)
@@ -78,12 +108,23 @@ class BettoWindow(QWidget):
     def __init__(self):
         super().__init__()
         self.engine = Engine()
+        self.chats = ChatStore()
         self.palette_ = PALETTES[config.theme]
         self.reduced_motion = False
         self.thread: QThread | None = None
-        self.worker: ReplyWorker | None = None
+        self.worker: ChatWorker | None = None
         self.active_bubble: ChatBubble | None = None
+        self.current_plan = None
+        self.last_prompt = ""
         self._buffer = ""
+
+        # Streamed tokens are painted on a timer rather than per token.
+        self._paint_timer = QTimer(self)
+        self._paint_timer.setSingleShot(True)
+        self._paint_timer.timeout.connect(self._flush_tokens)
+
+        self.chats.delete_empty()
+        self.conversation_id = self.chats.create()
 
         self.setObjectName("root")
         self.setWindowTitle("Betto")
@@ -96,6 +137,7 @@ class BettoWindow(QWidget):
 
         self.add_message(WELCOME, "system")
         self.refresh_sidebar()
+        self.refresh_chats()
         QTimer.singleShot(150, self.check_backend)
 
     # ── construction ─────────────────────────────────────────────────────
@@ -189,6 +231,22 @@ class BettoWindow(QWidget):
         outer = QVBoxLayout(self.sidebar)
         outer.setContentsMargins(SPACE["lg"], SPACE["lg"], SPACE["lg"], SPACE["lg"])
         outer.setSpacing(SPACE["md"])
+
+        self.new_chat_btn = QPushButton("  New chat")
+        self.new_chat_btn.setObjectName("newChat")
+        self.new_chat_btn.setFixedHeight(38)
+        self.new_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_chat_btn.setToolTip("Start a new conversation  (Ctrl+N)")
+        self.new_chat_btn.clicked.connect(self.new_chat)
+        outer.addWidget(self.new_chat_btn)
+
+        self.chat_heading = self._heading("CHATS", "memory")
+        outer.addLayout(self.chat_heading)
+        self.chat_list = QVBoxLayout()
+        self.chat_list.setSpacing(SPACE["xs"])
+        outer.addLayout(self.chat_list)
+
+        outer.addSpacing(SPACE["sm"])
 
         self.task_heading = self._heading("TASKS", "task")
         outer.addLayout(self.task_heading)
@@ -286,6 +344,8 @@ class BettoWindow(QWidget):
         return bar
 
     def _shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+N"), self, self.new_chat)
+        QShortcut(QKeySequence("Ctrl+R"), self, self.regenerate)
         QShortcut(QKeySequence("Ctrl+L"), self, self.clear_chat)
         QShortcut(QKeySequence("Ctrl+D"), self, self.toggle_theme)
         QShortcut(QKeySequence("Ctrl+B"), self, self.toggle_sidebar)
@@ -302,24 +362,28 @@ class BettoWindow(QWidget):
         self.setStyleSheet(stylesheet(p))
 
         self.sidebar_btn.setIcon(icons.icon("sidebar", p.text_muted, 19))
+        self.new_chat_btn.setIcon(icons.icon("send", p.on_primary, 14))
         self.theme_btn.setIcon(
             icons.icon("sun" if name == "dark" else "moon", p.text_muted, 19)
         )
         self.clear_btn.setIcon(icons.icon("clear", p.text_muted, 19))
         self.send_btn.setIcon(icons.icon("send", p.on_primary, 17))
 
-        for row in (self.task_heading, self.mem_heading):
+        for row in (self.chat_heading, self.task_heading, self.mem_heading):
             row._glyph.setPixmap(
                 icons.icon(row._icon_name, p.text_muted, 16).pixmap(16, 16)
             )
 
         self.typing.apply_palette(p)
+        available = self._available_width()
         for i in range(self.transcript_layout.count()):
             item = self.transcript_layout.itemAt(i).widget()
             if isinstance(item, MessageRow):
                 item.bubble.apply_palette(p)
+                item.fit_to(available)
 
         self.refresh_sidebar()
+        self.refresh_chats()
 
     def toggle_theme(self) -> None:
         self.apply_theme("dark" if config.theme == "light" else "light")
@@ -337,34 +401,45 @@ class BettoWindow(QWidget):
         self.status.style().polish(self.status)
 
     def check_backend(self) -> None:
-        if llm.is_available():
-            requested = config.model
-            models = llm.list_models()
-            resolved = llm.resolve_model()
-            self.model_box.blockSignals(True)
-            self.model_box.clear()
+        """Probe Ollama on a worker thread; the UI stays live meanwhile."""
+        self._requested_model = config.model
+        self.set_status("Connecting", "thinking")
+        self._probe_thread = QThread(self)
+        self._probe = BackendProbe()
+        self._probe.moveToThread(self._probe_thread)
+        self._probe_thread.started.connect(self._probe.run)
+        self._probe.done.connect(self.on_backend_checked)
+        self._probe_thread.start()
+
+    def on_backend_checked(self, available: bool, models: list, resolved: str) -> None:
+        self._probe_thread.finished.connect(self._probe_thread.deleteLater)
+        self._probe_thread.quit()  # no wait(): that would block the UI thread
+
+        self.model_box.blockSignals(True)
+        self.model_box.clear()
+        if available:
             self.model_box.addItem(AUTO_LABEL)
             self.model_box.addItems(models or [config.model])
             self.model_box.setCurrentText(
                 AUTO_LABEL if config.auto_model else config.model
             )
-            self.model_box.blockSignals(False)
+        else:
+            self.model_box.addItem(config.model)
+        self.model_box.blockSignals(False)
+
+        if available:
             self.set_status("Ready", "idle")
-            if resolved and resolved != requested:
+            if resolved and resolved != self._requested_model:
                 self.add_message(
-                    f"“{requested}” isn't installed — using {resolved} instead. "
-                    "Pick another from the model menu any time.",
+                    f"“{self._requested_model}” isn't installed — using {resolved} "
+                    "instead. Pick another from the model menu any time.",
                     "system",
                 )
         else:
-            self.model_box.blockSignals(True)
-            self.model_box.clear()
-            self.model_box.addItem(config.model)
-            self.model_box.blockSignals(False)
             self.set_status("Ollama offline", "offline")
             self.add_message(
-                "Can't reach Ollama at "
-                f"{config.ollama_url}. Start it with `ollama serve`, then press Ctrl+R.",
+                f"Can't reach Ollama at {config.ollama_url}. "
+                "Start it with `ollama serve`, then reopen Betto.",
                 "system",
             )
 
@@ -383,6 +458,7 @@ class BettoWindow(QWidget):
         bubble = ChatBubble(text, role, self.palette_)
         row = MessageRow(bubble, role)
         bubble.row = row
+        row.regenerate.connect(self.regenerate)
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
         row.fit_to(self._available_width())
@@ -409,13 +485,82 @@ class BettoWindow(QWidget):
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def clear_chat(self) -> None:
+    def clear_transcript(self) -> None:
         for i in reversed(range(self.transcript_layout.count())):
             w = self.transcript_layout.itemAt(i).widget()
             if isinstance(w, MessageRow):
                 w.setParent(None)
+
+    def clear_chat(self) -> None:
+        """Start a fresh conversation, keeping the old one in history."""
+        self.new_chat()
+
+    # ── conversations ────────────────────────────────────────────────────
+
+    def persist(self, role: str, content: str, model: str | None = None) -> None:
+        self.chats.add_message(self.conversation_id, role, content, model)
+        # Name the chat after its opening line, the way every chat app does.
+        if role == "user":
+            msgs = self.chats.messages(self.conversation_id)
+            if len([m for m in msgs if m["role"] == "user"]) == 1:
+                title = content.strip().split("\n")[0][:60]
+                self.chats.rename(self.conversation_id, title or "New chat")
+                self.refresh_chats()
+
+    def new_chat(self) -> None:
+        if self.thread is not None:
+            return
+        self.chats.delete_empty()
+        self.conversation_id = self.chats.create()
         self.engine.clear_history()
-        self.add_message("Conversation cleared.", "system")
+        self.clear_transcript()
+        self.add_message(WELCOME, "system")
+        self.last_prompt = ""
+        self.refresh_chats()
+
+    def open_chat(self, conversation_id: int) -> None:
+        if self.thread is not None:
+            return
+        self.conversation_id = conversation_id
+        self.clear_transcript()
+        self.engine.clear_history()
+
+        rows = self.chats.messages(conversation_id)
+        for m in rows:
+            bubble = self.add_message(m["content"], m["role"])
+            if m["role"] == "assistant" and m.get("model"):
+                bubble.row.set_source(m["model"], local=True)
+            # Rebuild the model's own view of the conversation too, so it has
+            # the context of what it's already said.
+            if m["role"] in ("user", "assistant"):
+                self.engine.history.append({"role": m["role"], "content": m["content"]})
+
+        users = [m for m in rows if m["role"] == "user"]
+        self.last_prompt = users[-1]["content"] if users else ""
+        self.refresh_chats()
+        QTimer.singleShot(30, self.scroll_to_bottom)
+
+    def delete_chat(self, conversation_id: int) -> None:
+        self.chats.delete(conversation_id)
+        if conversation_id == self.conversation_id:
+            self.new_chat()
+        else:
+            self.refresh_chats()
+
+    def regenerate(self) -> None:
+        """Drop the last reply and ask again."""
+        if self.thread is not None or not self.last_prompt:
+            return
+        self.chats.drop_last_assistant(self.conversation_id)
+        # Remove the trailing assistant turn from the transcript and history.
+        for i in reversed(range(self.transcript_layout.count())):
+            w = self.transcript_layout.itemAt(i).widget()
+            if isinstance(w, MessageRow) and w.bubble.role == "assistant":
+                w.setParent(None)
+                break
+        if self.engine.history and self.engine.history[-1]["role"] == "assistant":
+            self.engine.history.pop()
+        self.start_turn(self.last_prompt)
 
     # ── sending ──────────────────────────────────────────────────────────
 
@@ -433,42 +578,22 @@ class BettoWindow(QWidget):
         doc_height = int(self.composer.document().size().height())
         self.composer.setFixedHeight(max(52, min(150, doc_height + 24)))
 
-    def on_send(self) -> None:
+    def on_send(self, text: str | None = None) -> None:
         if self.thread is not None:
-            return  # a reply is already streaming
-        text = self.composer.toPlainText().strip()
+            return  # a turn is already running
+        text = text if text is not None else self.composer.toPlainText().strip()
         if not text:
             return
 
         self.composer.clear()
         self.add_message(text, "user")
+        self.persist("user", text)
+        self.last_prompt = text
+        self.start_turn(text)
 
-        # Routing can take a couple of seconds when the classifier runs, so
-        # say what's happening rather than leaving the window still.
+    def start_turn(self, text: str) -> None:
+        self.current_plan = None
         self.set_status("Routing", "thinking")
-        QApplication.processEvents()
-        plan = self.engine.plan(text)
-
-        if not plan.streams:
-            reply = self.engine.handle_instant(plan.intent, text)
-            self.add_message(reply, "assistant")
-            self.refresh_sidebar()
-            self.set_status("Ready", "idle")
-            return
-
-        if not llm.is_available():
-            self.add_message(
-                f"Ollama isn't reachable at {config.ollama_url}. Start it and try again.",
-                "system",
-            )
-            self.set_status("Ollama offline", "offline")
-            return
-
-        self.start_reply(plan, text)
-
-    def start_reply(self, plan, text: str) -> None:
-        self.current_plan = plan
-        self.set_status("Thinking", "thinking")
         self.send_btn.setEnabled(False)
         self.send_btn.setText("…")
         self.typing.set_reduced_motion(self.reduced_motion)
@@ -480,23 +605,44 @@ class BettoWindow(QWidget):
         # that look indistinguishable from a hang.
         self._warmup = QTimer(self)
         self._warmup.setSingleShot(True)
-        self._warmup.timeout.connect(
-            lambda: self.active_bubble is None
-            and self.set_status(f"Loading {plan.model}", "thinking")
-        )
+        self._warmup.timeout.connect(self._say_loading)
         self._warmup.start(4000)
 
         self._buffer = ""
         self.active_bubble = None
 
         self.thread = QThread(self)
-        self.worker = ReplyWorker(self.engine, plan.intent, text, plan.model)
+        self.worker = ChatWorker(self.engine, text)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
+        self.worker.planned.connect(self.on_planned)
+        self.worker.instant.connect(self.on_instant)
         self.worker.token.connect(self.on_token)
         self.worker.finished.connect(self.on_reply_done)
         self.worker.failed.connect(self.on_reply_failed)
         self.thread.start()
+
+    def _say_loading(self) -> None:
+        if self.active_bubble is None:
+            model = self.current_plan.model if self.current_plan else config.model
+            self.set_status(f"Loading {model}", "thinking")
+
+    def on_planned(self, plan) -> None:
+        self.current_plan = plan
+        if plan.streams:
+            self.set_status("Thinking", "thinking")
+
+    def on_instant(self, reply: str) -> None:
+        self.typing.stop()
+        self.typing_row.hide()
+        if reply:
+            bubble = self.add_message(reply, "assistant")
+            self.persist("assistant", reply)
+            if self.current_plan:
+                bubble.row.set_source(
+                    "built-in", local=True, detail=f"handled by {self.current_plan.intent}"
+                )
+        self.refresh_sidebar()
 
     def on_token(self, token: str) -> None:
         if self.active_bubble is None:
@@ -506,7 +652,7 @@ class BettoWindow(QWidget):
             self.typing_row.hide()
             self.set_status("Replying", "thinking")
             self.active_bubble = self.add_message("", "assistant")
-            plan = getattr(self, "current_plan", None)
+            plan = self.current_plan
             if plan is not None:
                 # Local until a cloud brain exists; the flag is already threaded
                 # through so a fallback only has to pass local=False.
@@ -514,6 +660,14 @@ class BettoWindow(QWidget):
                     plan.model, local=True, detail=f"{plan.kind} · {plan.why}"
                 )
         self._buffer += token
+        # Repainting on every token re-measures fonts over the whole message,
+        # which is what made long replies crawl. Coalesce into frames instead.
+        if not self._paint_timer.isActive():
+            self._paint_timer.start(60)
+
+    def _flush_tokens(self) -> None:
+        if self.active_bubble is None:
+            return
         self.active_bubble.set_text(self._buffer)
         bar = self.scroll.verticalScrollBar()
         # only auto-follow if the user hasn't scrolled up to read something
@@ -521,6 +675,8 @@ class BettoWindow(QWidget):
             self.scroll_to_bottom()
 
     def on_reply_failed(self, message: str) -> None:
+        self._paint_timer.stop()
+        self._flush_tokens()
         self.typing.stop()
         self.typing_row.hide()
         self.add_message(f"Something went wrong: {message}", "system")
@@ -528,9 +684,17 @@ class BettoWindow(QWidget):
         self.set_status("Ready", "idle")
 
     def on_reply_done(self) -> None:
+        self._paint_timer.stop()
+        self._flush_tokens()
         self.typing.stop()
         self.typing_row.hide()
-        if self.active_bubble is None:
+        if self._buffer:
+            self.persist(
+                "assistant",
+                self._buffer,
+                self.current_plan.model if self.current_plan else None,
+            )
+        elif self.active_bubble is None and self.current_plan and self.current_plan.streams:
             self.add_message("(empty response)", "system")
         self.teardown_thread()
         self.set_status("Ready", "idle")
@@ -543,9 +707,14 @@ class BettoWindow(QWidget):
 
     def teardown_thread(self) -> None:
         if self.thread is not None:
-            self.thread.quit()
-            self.thread.wait(2000)
-            self.thread.deleteLater()
+            # Don't wait() here — that blocks the UI thread until the worker's
+            # event loop actually exits, which is exactly the freeze we're
+            # trying to remove. Let Qt clean up when it's ready.
+            thread, worker = self.thread, self.worker
+            thread.finished.connect(thread.deleteLater)
+            if worker is not None:
+                thread.finished.connect(worker.deleteLater)
+            thread.quit()
         self.thread = None
         self.worker = None
         self.active_bubble = None
@@ -556,7 +725,31 @@ class BettoWindow(QWidget):
 
     def refresh_sidebar(self) -> None:
         self._fill(self.task_list, self.engine.tasks.list("pending"), "task")
-        self._fill(self.mem_list, self.engine.memory.recent(6), "memory")
+        self._fill(self.mem_list, self.engine.memory.recent(5), "memory")
+
+    def refresh_chats(self) -> None:
+        while self.chat_list.count():
+            w = self.chat_list.takeAt(0).widget()
+            if w:
+                w.setParent(None)
+
+        rows = [c for c in self.chats.list(12) if c["n"] or c["id"] == self.conversation_id]
+        if not rows:
+            empty = QLabel("No conversations yet")
+            empty.setObjectName("emptyHint")
+            self.chat_list.addWidget(empty)
+            return
+
+        for c in rows:
+            row = ChatRow(
+                c["id"],
+                c["title"],
+                self.palette_,
+                active=c["id"] == self.conversation_id,
+            )
+            row.opened.connect(self.open_chat)
+            row.removed.connect(self.delete_chat)
+            self.chat_list.addWidget(row)
 
     def _fill(self, layout: QVBoxLayout, items: list[dict], kind: str) -> None:
         while layout.count():
@@ -596,9 +789,16 @@ class BettoWindow(QWidget):
         self.refresh_sidebar()
 
     def closeEvent(self, event):
+        # On the way out it's fine to wait briefly — the window is going away,
+        # so a short block costs nothing and lets threads exit cleanly.
         if self.worker is not None:
             self.worker.cancel()
-        self.teardown_thread()
+        self._paint_timer.stop()
+        for thread in (getattr(self, "thread", None), getattr(self, "_probe_thread", None)):
+            if thread is not None and thread.isRunning():
+                thread.quit()
+                thread.wait(1500)
+        self.chats.delete_empty()
         super().closeEvent(event)
 
 

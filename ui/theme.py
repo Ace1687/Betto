@@ -192,6 +192,41 @@ QLabel#attribution {{
     font-size: {TYPE['tiny']}px;
     font-family: {FONT_MONO};
 }}
+
+/* per-message actions: present, but never competing with the message */
+QPushButton#msgAction {{
+    background: transparent;
+    color: {p.text_faint};
+    border: none;
+    padding: 1px 6px;
+    font-size: {TYPE['tiny']}px;
+}}
+QPushButton#msgAction:hover {{
+    color: {p.primary};
+    text-decoration: underline;
+}}
+
+QPushButton#newChat {{
+    background: {p.primary};
+    color: {p.on_primary};
+    border: none;
+    border-radius: {RADIUS['sm']}px;
+    font-weight: 700;
+    font-size: {TYPE['small']}px;
+    text-align: center;
+}}
+QPushButton#newChat:hover {{ background: {p.primary_hover}; }}
+QPushButton#newChat:pressed {{ background: {p.primary_press}; }}
+
+QPushButton#scrollDown {{
+    background: {p.surface};
+    color: {p.primary};
+    border: 1px solid {p.border_strong};
+    border-radius: {RADIUS['pill']}px;
+    font-size: {TYPE['small']}px;
+    padding: 6px 14px;
+}}
+QPushButton#scrollDown:hover {{ border-color: {p.primary}; }}
 QWidget#listCard {{
     background: {p.surface};
     border: 1px solid {p.border};

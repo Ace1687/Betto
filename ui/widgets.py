@@ -1,12 +1,13 @@
 """Custom widgets: chat bubbles, the typing indicator, and sidebar rows."""
 
-from html import escape
+import re
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QLinearGradient,
     QPainter,
     QPainterPath,
@@ -21,8 +22,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ui import icons
+from ui import icons, markdown
 from ui.theme import FONT_MONO, RADIUS, SPACE, TYPE, Palette
+
+# Cheap pre-check: skip the Markdown renderer entirely for plain prose.
+_MARKUP = re.compile(r"(```|`[^`]+`|\*\*|^\s*[-*+]\s|^\s*\d+[.)]\s|^#{1,4}\s|\[.+?\]\()", re.M)
 
 
 class ChatBubble(QWidget):
@@ -78,6 +82,10 @@ class ChatBubble(QWidget):
         self.label.setStyleSheet(
             f"color: {fg}; background: transparent; font-size: {size}px;"
         )
+        # Rendered Markdown carries palette colours inline, so it has to be
+        # rebuilt when the theme changes.
+        if getattr(self, "_raw", None) is not None:
+            self._render()
         self.update()
 
     def set_text(self, text: str) -> None:
@@ -88,48 +96,31 @@ class ChatBubble(QWidget):
     def text(self) -> str:
         return self._raw
 
-    # ── code blocks ──────────────────────────────────────────────────────
+    # ── rendering ────────────────────────────────────────────────────────
+
+    def _has_markup(self) -> bool:
+        return bool(_MARKUP.search(self._raw))
 
     def _render(self) -> None:
-        """Show fenced code in a monospace block; plain prose stays plain.
+        """Markdown for assistant replies; user text stays literal.
 
-        Code set in a proportional face loses its indentation alignment, which
-        is most of what makes code scannable.
+        Rendering a user's own message would mangle anything they typed with
+        asterisks or backticks in it.
         """
-        raw = self._raw
-        if "```" not in raw:
+        if self.role == "user" or not self._has_markup():
             self.label.setTextFormat(Qt.TextFormat.PlainText)
-            self.label.setText(raw)
+            self.label.setText(self._raw)
             return
 
-        parts = raw.split("```")
-        html = []
-        for i, part in enumerate(parts):
-            if i % 2 == 0:  # prose
-                if part.strip():
-                    html.append(escape(part).replace("\n", "<br>"))
-            else:  # code — first line may be a language tag
-                lines = part.split("\n")
-                if lines and lines[0].strip() and " " not in lines[0].strip():
-                    lines = lines[1:]
-                body = escape("\n".join(lines).strip("\n"))
-                html.append(
-                    f'<pre style="font-family:{FONT_MONO}; font-size:{TYPE["small"]}px; '
-                    f'margin:6px 0; white-space:pre;">{body}</pre>'
-                )
+        p = self.palette_
         self.label.setTextFormat(Qt.TextFormat.RichText)
-        self.label.setText("".join(html))
+        self.label.setText(
+            markdown.to_html(self._raw, p.text, p.surface_alt, p.border, p.primary)
+        )
 
     def _code_lines(self) -> list[tuple[str, bool]]:
         """Every line with a flag for whether it is code, for width measuring."""
-        out = []
-        for i, part in enumerate(self._raw.split("```")):
-            is_code = i % 2 == 1
-            lines = part.split("\n")
-            if is_code and lines and lines[0].strip() and " " not in lines[0].strip():
-                lines = lines[1:]
-            out.extend((ln, is_code) for ln in lines)
-        return out
+        return markdown.measure_lines(self._raw)
 
     # ── sizing ───────────────────────────────────────────────────────────
     #
@@ -146,7 +137,7 @@ class ChatBubble(QWidget):
         pad_w = m.left() + m.right()
 
         fm = self.label.fontMetrics()
-        if "```" in self._raw:
+        if self.role != "user" and self._has_markup():
             # Measure code lines in the monospace face they'll actually render
             # in, otherwise long code wraps and the indentation is ruined.
             mono = QFontMetrics(QFont(FONT_MONO.split(",")[0].strip('"'), TYPE["small"]))
@@ -203,10 +194,13 @@ class MessageRow(QWidget):
     indistinguishable from the app getting worse.
     """
 
+    regenerate = pyqtSignal()
+
     def __init__(self, bubble: ChatBubble, role: str, parent=None):
         super().__init__(parent)
         self.bubble = bubble
         self.source_label: QLabel | None = None
+        self.copy_btn: QPushButton | None = None
 
         column = QVBoxLayout()
         column.setContentsMargins(0, 0, 0, 0)
@@ -214,11 +208,31 @@ class MessageRow(QWidget):
         column.addWidget(bubble)
 
         if role == "assistant":
+            footer = QHBoxLayout()
+            footer.setContentsMargins(6, 0, 0, 0)
+            footer.setSpacing(SPACE["sm"])
+
             self.source_label = QLabel("")
             self.source_label.setObjectName("attribution")
-            self.source_label.setContentsMargins(6, 0, 0, 0)
             self.source_label.hide()
-            column.addWidget(self.source_label)
+            footer.addWidget(self.source_label)
+
+            self.copy_btn = QPushButton("Copy")
+            self.copy_btn.setObjectName("msgAction")
+            self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.copy_btn.setToolTip("Copy this reply")
+            self.copy_btn.clicked.connect(self._copy)
+            footer.addWidget(self.copy_btn)
+
+            self.regen_btn = QPushButton("Retry")
+            self.regen_btn.setObjectName("msgAction")
+            self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.regen_btn.setToolTip("Answer again")
+            self.regen_btn.clicked.connect(lambda: self.regenerate.emit())
+            footer.addWidget(self.regen_btn)
+
+            footer.addStretch(1)
+            column.addLayout(footer)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -244,6 +258,12 @@ class MessageRow(QWidget):
         if detail:
             self.source_label.setToolTip(detail)
         self.source_label.show()
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText(self.bubble.text())
+        if self.copy_btn:
+            self.copy_btn.setText("Copied")
+            QTimer.singleShot(1400, lambda: self.copy_btn and self.copy_btn.setText("Copy"))
 
     # Comfortable line length. Prose is easiest to read at roughly 45-75
     # characters; past that the eye loses its place returning to the next line.
@@ -323,6 +343,70 @@ class TypingIndicator(QWidget):
             painter.setBrush(color)
             painter.drawEllipse(QPointF(cx, self.height() / 2), r, r)
         painter.end()
+
+
+class ChatRow(QWidget):
+    """One saved conversation in the sidebar."""
+
+    opened = pyqtSignal(int)
+    removed = pyqtSignal(int)
+
+    def __init__(self, chat_id: int, title: str, palette: Palette, active: bool = False):
+        super().__init__()
+        self.chat_id = chat_id
+        self.palette_ = palette
+        self.active = active
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.label = QLabel(title or "New chat")
+        self.label.setWordWrap(False)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        colour = palette.primary if active else palette.text
+        weight = 700 if active else 400
+        self.label.setStyleSheet(
+            f"color:{colour}; font-size:{TYPE['small']}px; font-weight:{weight};"
+        )
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 7, 6, 7)
+        layout.setSpacing(SPACE["sm"])
+        layout.addWidget(self.label, 1)
+
+        self.del_btn = QPushButton()
+        self.del_btn.setObjectName("iconBtn")
+        self.del_btn.setIcon(icons.icon("trash", palette.text_faint, 14))
+        self.del_btn.setFixedSize(24, 24)
+        self.del_btn.setToolTip("Delete conversation")
+        self.del_btn.setAccessibleName(f"Delete conversation {chat_id}")
+        self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.del_btn.clicked.connect(lambda: self.removed.emit(self.chat_id))
+        layout.addWidget(self.del_btn, 0)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.opened.emit(self.chat_id)
+        super().mousePressEvent(event)
+
+    def paintEvent(self, event):
+        p = self.palette_
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
+        painter.fillPath(path, QColor(p.surface if self.active else p.surface_alt))
+        painter.setPen(QColor(p.primary if self.active else p.border))
+        painter.drawPath(path)
+        painter.end()
+
+    def resizeEvent(self, event):
+        # Elide long titles rather than stretching the sidebar.
+        fm = self.label.fontMetrics()
+        avail = max(40, self.width() - 52)
+        full = self.label.toolTip() or self.label.text()
+        self.label.setToolTip(full)
+        self.label.setText(fm.elidedText(full, Qt.TextElideMode.ElideRight, avail))
+        super().resizeEvent(event)
 
 
 class ListRow(QWidget):

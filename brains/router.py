@@ -104,9 +104,17 @@ Fields:
   "quick"    a greeting, a thank-you, or a one-line answer
   "general"  ordinary conversation
 
+"todo" is only about the user's own saved reminders. A message that merely
+contains the words "list", "add" or "task" is not a todo command unless the
+user is managing their own reminders.
+
 Examples:
 "add milk to my todo list" -> {"intent":"todo","kind":"quick"}
 "what's on my list" -> {"intent":"todo","kind":"quick"}
+"mark task 3 done" -> {"intent":"todo","kind":"quick"}
+"list three benefits of version control" -> {"intent":"answer","kind":"reason"}
+"list the steps to set up a virtualenv" -> {"intent":"answer","kind":"reason"}
+"add a dark mode toggle to my page" -> {"intent":"answer","kind":"code"}
 "remember my exam is on the 14th" -> {"intent":"memory","kind":"quick"}
 "can you make me a website?" -> {"intent":"answer","kind":"code"}
 "write a function to reverse a list" -> {"intent":"answer","kind":"code"}
