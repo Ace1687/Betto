@@ -5,13 +5,30 @@ Nothing here touches the terminal or Qt — it returns text or yields tokens.
 """
 
 import re
+from dataclasses import dataclass
 from typing import Iterator
 
-from brains import llm, router
+from brains import llm, router, selector
 from config import config
 from memory.store import MemoryStore
 from tasks.manager import TaskManager
 from web.search import format_results, search
+
+
+@dataclass
+class Plan:
+    """What Betto decided to do with a message, and with which brain."""
+
+    intent: str
+    kind: str
+    model: str
+    why: str          # why this model
+    route_source: str  # "regex" | "model" | "fallback:..."
+    preloaded: bool    # was the model already in memory
+
+    @property
+    def streams(self) -> bool:
+        return self.intent in ("chat", "search")
 
 
 class Engine:
@@ -22,7 +39,24 @@ class Engine:
 
     # ── routing ──────────────────────────────────────────────────────────
 
+    def plan(self, text: str) -> Plan:
+        """Classify the message and pick the model to answer it with."""
+        decision = router.classify(text)
+
+        if not config.auto_model:
+            return Plan(
+                decision.intent, decision.kind, config.model,
+                "pinned by you", decision.source, True,
+            )
+
+        choice = selector.choose(decision.kind, config.model)
+        return Plan(
+            decision.intent, decision.kind, choice.model,
+            choice.reason, decision.source, choice.loaded,
+        )
+
     def route(self, text: str) -> str:
+        """Intent only — kept for the CLI and older callers."""
         return router.route(text)
 
     def is_streaming_intent(self, intent: str) -> bool:
@@ -105,7 +139,7 @@ class Engine:
 
     # ── streaming intents ────────────────────────────────────────────────
 
-    def stream_search(self, text: str) -> Iterator[str]:
+    def stream_search(self, text: str, model: str | None = None) -> Iterator[str]:
         query = (
             re.sub(r"\b(search|look up|find online|search for)\b", "", text, flags=re.I).strip()
             or text
@@ -119,22 +153,22 @@ class Engine:
             },
             {"role": "user", "content": f"Query: {query}\n\n{summary}"},
         ]
-        yield from llm.stream_chat(msgs)
+        yield from llm.stream_chat(msgs, model=model)
 
-    def stream_chat(self, text: str) -> Iterator[str]:
+    def stream_chat(self, text: str, model: str | None = None) -> Iterator[str]:
         self.history.append({"role": "user", "content": text})
         trimmed = [self.history[0]] + self.history[1:][-config.max_context * 2:]
         collected = []
-        for token in llm.stream_chat(trimmed):
+        for token in llm.stream_chat(trimmed, model=model):
             collected.append(token)
             yield token
         self.history.append({"role": "assistant", "content": "".join(collected)})
 
-    def stream_reply(self, intent: str, text: str) -> Iterator[str]:
+    def stream_reply(self, intent: str, text: str, model: str | None = None) -> Iterator[str]:
         if intent == "search":
-            yield from self.stream_search(text)
+            yield from self.stream_search(text, model)
         else:
-            yield from self.stream_chat(text)
+            yield from self.stream_chat(text, model)
 
     # ── housekeeping ─────────────────────────────────────────────────────
 

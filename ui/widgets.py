@@ -1,7 +1,16 @@
 """Custom widgets: chat bubbles, the typing indicator, and sidebar rows."""
 
+from html import escape
+
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
+from PyQt6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+)
 from PyQt6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -13,7 +22,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ui import icons
-from ui.theme import RADIUS, SPACE, TYPE, Palette
+from ui.theme import FONT_MONO, RADIUS, SPACE, TYPE, Palette
 
 
 class ChatBubble(QWidget):
@@ -26,8 +35,9 @@ class ChatBubble(QWidget):
         self.palette_ = palette
         self._radius = RADIUS["lg"]
         self._cap = 600  # replaced by the row's resizeEvent on first layout
+        self._raw = text
 
-        self.label = QLabel(text)
+        self.label = QLabel()
         self.label.setWordWrap(True)
         self.label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -45,6 +55,7 @@ class ChatBubble(QWidget):
         pad = (14, 9, 14, 10) if role == "system" else (16, 11, 16, 12)
         layout.setContentsMargins(*pad)
         layout.addWidget(self.label)
+        self._render()
 
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
         self.apply_palette(palette)
@@ -70,11 +81,55 @@ class ChatBubble(QWidget):
         self.update()
 
     def set_text(self, text: str) -> None:
-        self.label.setText(text)
+        self._raw = text
+        self._render()
         self.fit(self._cap)
 
     def text(self) -> str:
-        return self.label.text()
+        return self._raw
+
+    # ── code blocks ──────────────────────────────────────────────────────
+
+    def _render(self) -> None:
+        """Show fenced code in a monospace block; plain prose stays plain.
+
+        Code set in a proportional face loses its indentation alignment, which
+        is most of what makes code scannable.
+        """
+        raw = self._raw
+        if "```" not in raw:
+            self.label.setTextFormat(Qt.TextFormat.PlainText)
+            self.label.setText(raw)
+            return
+
+        parts = raw.split("```")
+        html = []
+        for i, part in enumerate(parts):
+            if i % 2 == 0:  # prose
+                if part.strip():
+                    html.append(escape(part).replace("\n", "<br>"))
+            else:  # code — first line may be a language tag
+                lines = part.split("\n")
+                if lines and lines[0].strip() and " " not in lines[0].strip():
+                    lines = lines[1:]
+                body = escape("\n".join(lines).strip("\n"))
+                html.append(
+                    f'<pre style="font-family:{FONT_MONO}; font-size:{TYPE["small"]}px; '
+                    f'margin:6px 0; white-space:pre;">{body}</pre>'
+                )
+        self.label.setTextFormat(Qt.TextFormat.RichText)
+        self.label.setText("".join(html))
+
+    def _code_lines(self) -> list[tuple[str, bool]]:
+        """Every line with a flag for whether it is code, for width measuring."""
+        out = []
+        for i, part in enumerate(self._raw.split("```")):
+            is_code = i % 2 == 1
+            lines = part.split("\n")
+            if is_code and lines and lines[0].strip() and " " not in lines[0].strip():
+                lines = lines[1:]
+            out.extend((ln, is_code) for ln in lines)
+        return out
 
     # ── sizing ───────────────────────────────────────────────────────────
     #
@@ -91,10 +146,22 @@ class ChatBubble(QWidget):
         pad_w = m.left() + m.right()
 
         fm = self.label.fontMetrics()
-        natural = max(
-            (fm.horizontalAdvance(line) for line in self.label.text().split("\n")),
-            default=0,
-        )
+        if "```" in self._raw:
+            # Measure code lines in the monospace face they'll actually render
+            # in, otherwise long code wraps and the indentation is ruined.
+            mono = QFontMetrics(QFont(FONT_MONO.split(",")[0].strip('"'), TYPE["small"]))
+            natural = max(
+                (
+                    (mono if is_code else fm).horizontalAdvance(line)
+                    for line, is_code in self._code_lines()
+                ),
+                default=0,
+            )
+        else:
+            natural = max(
+                (fm.horizontalAdvance(line) for line in self._raw.split("\n")),
+                default=0,
+            )
         # +2px guards against the advance rounding a hair under what wrapping needs
         inner = max(1, min(natural + 2, cap - pad_w))
         self.label.setFixedWidth(inner)
@@ -168,11 +235,14 @@ class MessageRow(QWidget):
             layout.addLayout(column, 0)
             layout.addStretch(1)
 
-    def set_source(self, name: str, local: bool = True) -> None:
-        """Name the brain that produced this reply."""
+    def set_source(self, name: str, local: bool = True, detail: str = "") -> None:
+        """Name the brain that produced this reply, and why it was picked."""
         if self.source_label is None:
             return
-        self.source_label.setText(f"{'local' if local else 'cloud'} · {name}")
+        text = f"{'local' if local else 'cloud'} · {name}"
+        self.source_label.setText(text)
+        if detail:
+            self.source_label.setToolTip(detail)
         self.source_label.show()
 
     # Comfortable line length. Prose is easiest to read at roughly 45-75

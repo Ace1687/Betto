@@ -33,9 +33,14 @@ from ui import icons
 from ui.theme import PALETTES, SPACE, stylesheet
 from ui.widgets import ChatBubble, ListRow, MessageRow, TypingIndicator
 
+AUTO_LABEL = "Auto"
+
 WELCOME = (
     "Betto is ready. Ask anything, or try “add task finish accounting revision”, "
-    "“remember my exam is on the 14th”, or “search latest Ollama models”."
+    "“remember my exam is on the 14th”, or “search latest Ollama models”.\n\n"
+    "The model picker is on Auto: Betto reads each message and chooses the "
+    "brain itself — a coding model for code, a faster one for short replies. "
+    "Pick a specific model to override it."
 )
 
 
@@ -46,11 +51,12 @@ class ReplyWorker(QObject):
     finished = pyqtSignal()
     failed = pyqtSignal(str)
 
-    def __init__(self, engine: Engine, intent: str, text: str):
+    def __init__(self, engine: Engine, intent: str, text: str, model: str | None = None):
         super().__init__()
         self.engine = engine
         self.intent = intent
         self.text = text
+        self.model = model
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -58,7 +64,7 @@ class ReplyWorker(QObject):
 
     def run(self) -> None:
         try:
-            for tok in self.engine.stream_reply(self.intent, self.text):
+            for tok in self.engine.stream_reply(self.intent, self.text, self.model):
                 if self._cancelled:
                     break
                 self.token.emit(tok)
@@ -337,8 +343,11 @@ class BettoWindow(QWidget):
             resolved = llm.resolve_model()
             self.model_box.blockSignals(True)
             self.model_box.clear()
+            self.model_box.addItem(AUTO_LABEL)
             self.model_box.addItems(models or [config.model])
-            self.model_box.setCurrentText(config.model)
+            self.model_box.setCurrentText(
+                AUTO_LABEL if config.auto_model else config.model
+            )
             self.model_box.blockSignals(False)
             self.set_status("Ready", "idle")
             if resolved and resolved != requested:
@@ -360,7 +369,12 @@ class BettoWindow(QWidget):
             )
 
     def on_model_changed(self, name: str) -> None:
-        if name:
+        if not name:
+            return
+        if name == AUTO_LABEL:
+            config.auto_model = True
+        else:
+            config.auto_model = False
             config.model = name
 
     # ── messages ─────────────────────────────────────────────────────────
@@ -429,12 +443,17 @@ class BettoWindow(QWidget):
         self.composer.clear()
         self.add_message(text, "user")
 
-        intent = self.engine.route(text)
+        # Routing can take a couple of seconds when the classifier runs, so
+        # say what's happening rather than leaving the window still.
+        self.set_status("Routing", "thinking")
+        QApplication.processEvents()
+        plan = self.engine.plan(text)
 
-        if not self.engine.is_streaming_intent(intent):
-            reply = self.engine.handle_instant(intent, text)
+        if not plan.streams:
+            reply = self.engine.handle_instant(plan.intent, text)
             self.add_message(reply, "assistant")
             self.refresh_sidebar()
+            self.set_status("Ready", "idle")
             return
 
         if not llm.is_available():
@@ -445,9 +464,10 @@ class BettoWindow(QWidget):
             self.set_status("Ollama offline", "offline")
             return
 
-        self.start_reply(intent, text)
+        self.start_reply(plan, text)
 
-    def start_reply(self, intent: str, text: str) -> None:
+    def start_reply(self, plan, text: str) -> None:
+        self.current_plan = plan
         self.set_status("Thinking", "thinking")
         self.send_btn.setEnabled(False)
         self.send_btn.setText("…")
@@ -462,7 +482,7 @@ class BettoWindow(QWidget):
         self._warmup.setSingleShot(True)
         self._warmup.timeout.connect(
             lambda: self.active_bubble is None
-            and self.set_status(f"Loading {config.model}", "thinking")
+            and self.set_status(f"Loading {plan.model}", "thinking")
         )
         self._warmup.start(4000)
 
@@ -470,7 +490,7 @@ class BettoWindow(QWidget):
         self.active_bubble = None
 
         self.thread = QThread(self)
-        self.worker = ReplyWorker(self.engine, intent, text)
+        self.worker = ReplyWorker(self.engine, plan.intent, text, plan.model)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
         self.worker.token.connect(self.on_token)
@@ -486,9 +506,13 @@ class BettoWindow(QWidget):
             self.typing_row.hide()
             self.set_status("Replying", "thinking")
             self.active_bubble = self.add_message("", "assistant")
-            # Local until a cloud brain exists; the flag is already threaded
-            # through so a fallback only has to pass local=False.
-            self.active_bubble.row.set_source(config.model, local=True)
+            plan = getattr(self, "current_plan", None)
+            if plan is not None:
+                # Local until a cloud brain exists; the flag is already threaded
+                # through so a fallback only has to pass local=False.
+                self.active_bubble.row.set_source(
+                    plan.model, local=True, detail=f"{plan.kind} · {plan.why}"
+                )
         self._buffer += token
         self.active_bubble.set_text(self._buffer)
         bar = self.scroll.verticalScrollBar()

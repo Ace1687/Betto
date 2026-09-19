@@ -32,6 +32,18 @@ class Config:
     num_ctx: int = 4096
     keep_alive: str = "5m"
     num_thread: int = 4
+
+    # ── routing ──────────────────────────────────────────────────────────
+    # auto_model: let the router pick the model per task. Set False to pin
+    #   whatever `model` says.
+    # router_model: small and resident (keep_alive -1) so classification adds
+    #   ~a second, not a cold load. Intent classification only — it never
+    #   writes the reply.
+    auto_model: bool = True
+    use_llm_router: bool = True
+    router_model: str = "qwen3.5:0.8b-q8_0"
+    router_keep_alive: int = -1  # integer, not "-1": Ollama parses strings as durations
+    router_timeout: int = 90     # covers a cold load of the router model
     system_prompt: str = (
         "You are Betto, Abdulaziz's personal assistant. He is a computing "
         "student who builds things: software, robotics, 3D printing.\n\n"
