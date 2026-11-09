@@ -94,10 +94,17 @@ class ChatWorker(QObject):
                 self.finished.emit()
                 return
 
-            for tok in self.engine.stream_reply(plan.intent, self.text, plan.model):
-                if self._cancelled:
-                    break
-                self.token.emit(tok)
+            stream = self.engine.stream_reply(plan.intent, self.text, plan.model)
+            try:
+                for tok in stream:
+                    if self._cancelled:
+                        break
+                    self.token.emit(tok)
+            finally:
+                # Close it here rather than leaving it to the garbage
+                # collector, so the engine's own `finally` - the one that
+                # repairs history after a Stop - runs before this turn ends.
+                stream.close()
         except Exception as exc:  # surfaced in the transcript, never swallowed
             self.failed.emit(str(exc))
             return
@@ -560,6 +567,11 @@ class BettoWindow(QWidget):
                 break
         if self.engine.history and self.engine.history[-1]["role"] == "assistant":
             self.engine.history.pop()
+        if self.engine.history and self.engine.history[-1]["role"] == "user":
+            # stream_chat appends it again. Leaving it here put the same
+            # message in twice, which is what made a retried answer come back
+            # oddly repetitive.
+            self.engine.history.pop()
         self.start_turn(self.last_prompt)
 
     # ── sending ──────────────────────────────────────────────────────────
@@ -706,6 +718,12 @@ class BettoWindow(QWidget):
             self.set_status("Stopped", "idle")
 
     def teardown_thread(self) -> None:
+        # The "Loading <model>" timer only gets cancelled by the first token,
+        # and an instant reply (a task, a memory) produces none. It would then
+        # fire four seconds after the pill already said Ready and drag it back
+        # to Loading, for a model that was never being loaded.
+        if hasattr(self, "_warmup"):
+            self._warmup.stop()
         if self.thread is not None:
             # Don't wait() here — that blocks the UI thread until the worker's
             # event loop actually exits, which is exactly the freeze we're

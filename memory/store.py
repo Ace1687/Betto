@@ -1,7 +1,37 @@
-import sqlite3
 import json
+import re
+import sqlite3
 from datetime import datetime
+
 from config import config
+
+# Matching on any word longer than two characters meant "the", "what" and
+# "about" scored against nearly every row, so a question like "what do you
+# know about my exam" pulled back unrelated memories - and once search feeds
+# the model's system prompt, that junk becomes something it tries to use.
+_STOP = {
+    "the", "and", "but", "not", "what", "when", "where", "which", "who",
+    "whom", "whose", "how", "why", "are", "was", "were", "you", "your",
+    "yours", "for", "with", "that", "this", "these", "those", "have", "has",
+    "had", "can", "could", "would", "should", "does", "did", "doing", "about",
+    "tell", "know", "remember", "recall", "please", "there", "they", "them",
+    "from", "into", "than", "then", "some", "any", "all", "its", "his", "her",
+    "him", "mine", "ours", "just", "also", "too", "very", "say", "said",
+}
+
+
+def keywords(query: str) -> list[str]:
+    """Content words from a query, lowercased and de-duplicated.
+
+    A word-character scan rather than `split()`, so trailing punctuation
+    isn't glued to a word ("exam?" never matched "exam") and non-Latin
+    scripts - Arabic included - survive.
+    """
+    seen: list[str] = []
+    for w in re.findall(r"\w+", query.lower()):
+        if len(w) > 2 and w not in _STOP and w not in seen:
+            seen.append(w)
+    return seen
 
 
 class MemoryStore:
@@ -32,7 +62,9 @@ class MemoryStore:
         return cur.lastrowid
 
     def search(self, query: str, limit: int = 5) -> list[dict]:
-        words = [w for w in query.lower().split() if len(w) > 2]
+        words = keywords(query)
+        if not words:
+            return []
         rows = self.conn.execute(
             "SELECT id, content, created FROM memories ORDER BY created DESC LIMIT 200"
         ).fetchall()

@@ -15,7 +15,7 @@ def _payload(
     options: dict | None = None,
     think: bool | None = None,
 ) -> dict:
-    """Request body with this machine's runtime tuning applied.
+    """Request body for /api/chat with this machine's runtime tuning applied.
 
     keep_alive must be a duration string ("5m") or the integer -1 for "keep
     resident". The *string* "-1" is rejected by Ollama with
@@ -26,7 +26,12 @@ def _payload(
         opts.update(options)
     body = {
         "model": model or config.model,
-        "prompt": build_prompt(messages),
+        # Role-tagged turns, not a flattened string. Ollama applies the
+        # model's own chat template to these, which is what small Qwen models
+        # are tuned for — a hand-rolled "User: ... Assistant: ..." transcript
+        # bypasses it and the system prompt is the first thing they stop
+        # honouring.
+        "messages": messages,
         "stream": stream,
         "keep_alive": config.keep_alive if keep_alive is None else keep_alive,
         "options": opts,
@@ -50,26 +55,32 @@ def chat(
 ) -> str:
     """Return the full response text. Blocking."""
     if stream:
-        return "".join(stream_chat(messages, model=model))
+        return "".join(stream_chat(messages, model=model, think=think))
 
     r = requests.post(
-        f"{config.ollama_url}/api/generate",
+        f"{config.ollama_url}/api/chat",
         json=_payload(messages, False, model, keep_alive, options, think),
         timeout=timeout or config.timeout,
     )
     r.raise_for_status()
-    return r.json().get("response", "")
+    return r.json().get("message", {}).get("content", "")
 
 
-def stream_chat(messages: list[dict], model: str | None = None) -> Iterator[str]:
-    """Yield response tokens as Ollama produces them.
+def stream_chat(
+    messages: list[dict],
+    model: str | None = None,
+    think: bool | None = None,
+) -> Iterator[str]:
+    """Yield reply tokens as Ollama produces them.
 
-    Ollama streams newline-delimited JSON objects; each carries a `response`
-    fragment and the last one sets `done`.
+    Ollama streams newline-delimited JSON objects; each carries a
+    `message.content` fragment and the last one sets `done`. Any reasoning the
+    model does arrives separately in `message.thinking`, which is deliberately
+    not yielded — it isn't the answer.
     """
     with requests.post(
-        f"{config.ollama_url}/api/generate",
-        json=_payload(messages, True, model),
+        f"{config.ollama_url}/api/chat",
+        json=_payload(messages, True, model, think=think),
         timeout=config.timeout,
         stream=True,
     ) as r:
@@ -84,7 +95,7 @@ def stream_chat(messages: list[dict], model: str | None = None) -> Iterator[str]
                 chunk = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            fragment = chunk.get("response", "")
+            fragment = chunk.get("message", {}).get("content", "")
             if fragment:
                 yield fragment
             if chunk.get("done"):
@@ -173,7 +184,12 @@ def is_available() -> bool:
 
 
 def build_prompt(messages: list[dict]) -> str:
-    """Flatten chat history into a single prompt for /api/generate."""
+    """Flatten chat history into a single /api/generate prompt.
+
+    Unused: everything goes through /api/chat now, which applies the model's
+    own chat template. Kept only for the raw-completion endpoint, should
+    anything ever need it.
+    """
     parts = []
     for m in messages:
         role = m.get("role", "user")

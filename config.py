@@ -33,6 +33,16 @@ class Config:
     keep_alive: str = "5m"
     num_thread: int = 4
 
+    # think: qwen3.5 reasons before answering and puts that in a separate
+    #   `thinking` field, which is not the reply and is never shown. Measured
+    #   on this machine, "name one benefit of version control":
+    #       think on   150s+ and 4518 characters of hidden reasoning,
+    #                  still no visible token when the test gave up
+    #       think off  6.6s, correct answer
+    #   On a CPU-only 4B that trade is not close. Set True if a hard reasoning
+    #   task is worth minutes of a blank screen.
+    think: bool = False
+
     # ── routing ──────────────────────────────────────────────────────────
     # auto_model: let the router pick the model per task. Set False to pin
     #   whatever `model` says.

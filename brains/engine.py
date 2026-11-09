@@ -105,8 +105,33 @@ class Engine:
         return "Try: add task <title> | list tasks | done <id> | delete <id>"
 
     def handle_memory(self, text: str) -> str:
+        """Save, recall or forget.
+
+        Order matters. "What do you remember about my exam?" contains the word
+        *remember*, so testing the save branch first stored the question as a
+        new memory instead of answering it. Read and delete come first now.
+        """
         lower = text.lower()
 
+        # 1) recall - a question about what's stored, not an order to store
+        if any(k in lower for k in ("recall", "what do you know", "what do you remember")):
+            query = re.sub(
+                r"\b(recall|what do you (know|remember)( about)?)\b", "", text, flags=re.I
+            ).strip(" ?.!")
+            results = self.memory.search(query) if query else self.memory.recent()
+            if not results:
+                return f"Nothing stored about {query}." if query else "Nothing stored."
+            return "\n".join(f"  [{r['id']}] {r['content']}" for r in results)
+
+        # 2) forget
+        if "forget" in lower:
+            ids = re.findall(r"\d+", text)
+            if not ids:
+                return "Which memory ID?"
+            self.memory.delete(int(ids[0]))
+            return f"Memory {ids[0]} deleted."
+
+        # 3) save - last, so it only catches what isn't a read or a delete
         if any(k in lower for k in ("remember", "save", "store")):
             content = re.sub(
                 r"\b(remember|save this|store)\b", "", text, flags=re.I
@@ -115,22 +140,6 @@ class Engine:
                 return "What should I remember?"
             mid = self.memory.save(content)
             return f"Remembered (#{mid})."
-
-        if any(k in lower for k in ("recall", "what do you know", "what do you remember")):
-            query = re.sub(
-                r"\b(recall|what do you (know|remember) about)\b", "", text, flags=re.I
-            ).strip()
-            results = self.memory.search(query) if query else self.memory.recent()
-            if not results:
-                return "Nothing stored."
-            return "\n".join(f"  [{r['id']}] {r['content']}" for r in results)
-
-        if "forget" in lower:
-            ids = re.findall(r"\d+", text)
-            if not ids:
-                return "Which memory ID?"
-            self.memory.delete(int(ids[0]))
-            return f"Memory {ids[0]} deleted."
 
         return "Try: remember <info> | recall <topic> | forget <id>"
 
@@ -180,16 +189,48 @@ class Engine:
             },
             {"role": "user", "content": f"Query: {query}\n\n{summary}"},
         ]
-        yield from llm.stream_chat(msgs, model=model)
+        yield from llm.stream_chat(msgs, model=model, think=config.think)
+
+    def _system_with_memory(self, text: str) -> str:
+        """The system prompt plus any stored facts relevant to this message.
+
+        Saving a memory wrote a row to a database the model never saw, so
+        Betto only "knew" a fact if you typed `recall`. Facts are injected per
+        turn rather than written into history[0], so nothing accumulates and a
+        fact that stops being relevant simply stops being sent.
+        """
+        base = self.history[0]["content"]
+        facts = self.memory.search(text, limit=5)
+        if not facts:
+            return base
+        notes = "\n".join(f"- {f['content']}" for f in facts)
+        return (
+            base
+            + "\n\nThings he asked you to remember (use only if relevant to "
+            "what he just said, and don't recite them back):\n"
+            + notes
+        )
 
     def stream_chat(self, text: str, model: str | None = None) -> Iterator[str]:
         self.history.append({"role": "user", "content": text})
-        trimmed = [self.history[0]] + self.history[1:][-config.max_context * 2:]
-        collected = []
-        for token in llm.stream_chat(trimmed, model=model):
-            collected.append(token)
-            yield token
-        self.history.append({"role": "assistant", "content": "".join(collected)})
+        system = {"role": "system", "content": self._system_with_memory(text)}
+        trimmed = [system] + self.history[1:][-config.max_context * 2:]
+
+        collected: list[str] = []
+        try:
+            for token in llm.stream_chat(trimmed, model=model, think=config.think):
+                collected.append(token)
+                yield token
+        finally:
+            # Stop, or an error, closes this generator early. Without the
+            # finally, history ended on two user turns in a row and the next
+            # reply answered the wrong message.
+            if collected:
+                self.history.append(
+                    {"role": "assistant", "content": "".join(collected)}
+                )
+            else:
+                self.history.pop()  # nothing came back - drop the dangling user turn
 
     def stream_reply(self, intent: str, text: str, model: str | None = None) -> Iterator[str]:
         if intent == "search":
