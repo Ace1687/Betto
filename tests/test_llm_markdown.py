@@ -171,3 +171,63 @@ class Markdown(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Segments(unittest.TestCase):
+    """What the chat bubble builds its widgets from."""
+
+    def test_plain_prose_is_one_text_segment(self):
+        self.assertEqual(
+            markdown.segments("just a sentence"), [("text", "", "just a sentence")]
+        )
+
+    def test_code_is_separated_with_its_language(self):
+        out = markdown.segments("before\n```python\nx = 1\n```\nafter")
+        self.assertEqual([k for k, _, _ in out], ["text", "code", "text"])
+        self.assertEqual(out[1], ("code", "python", "x = 1"))
+
+    def test_fence_without_a_language(self):
+        out = markdown.segments("```\nx = 1\n```")
+        self.assertEqual(out[0], ("code", "", "x = 1"))
+
+    def test_a_block_still_being_typed_is_already_a_block(self):
+        """Streaming: the fence opens long before it closes. If the half-typed
+        block rendered as prose it would re-flow the moment it finished."""
+        out = markdown.segments("here:\n```python\nx = ")
+        self.assertEqual([k for k, _, _ in out], ["text", "code"])
+        self.assertEqual(out[1][1], "python")
+
+    def test_two_blocks(self):
+        out = markdown.segments("```py\na\n```\nmid\n```sh\nb\n```")
+        self.assertEqual([k for k, _, _ in out], ["code", "text", "code"])
+
+    def test_blank_prose_between_blocks_is_dropped(self):
+        out = markdown.segments("```py\na\n```\n\n```sh\nb\n```")
+        self.assertEqual([k for k, _, _ in out], ["code", "code"])
+
+    def test_a_one_word_first_line_is_code_not_a_language(self):
+        out = markdown.segments("```main()\nprint(1)\n```")
+        self.assertEqual(out[0][1], "")
+        self.assertIn("main()", out[0][2])
+
+
+class ReducedMotion(unittest.TestCase):
+    def setUp(self):
+        self._saved = getattr(config, "reduced_motion", None)
+
+    def tearDown(self):
+        config.reduced_motion = self._saved
+
+    def test_config_overrides_the_system_setting(self):
+        from ui import motion
+
+        config.reduced_motion = True
+        self.assertTrue(motion.reduced_motion())
+        config.reduced_motion = False
+        self.assertFalse(motion.reduced_motion())
+
+    def test_following_the_system_returns_a_bool(self):
+        from ui import motion
+
+        config.reduced_motion = None
+        self.assertIsInstance(motion.reduced_motion(), bool)

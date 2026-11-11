@@ -6,13 +6,16 @@ arrives full of literal ** and ``` and reads worse than plain text would.
 Deliberately limited to what actually shows up in chat: fenced code, inline
 code, bold, italic, headings, bullet and numbered lists, and links. Anything
 else is left as text rather than half-rendered.
+
+Fenced code is handed back separately by `segments()`, so the bubble can make
+each block a real widget with its own copy button instead of baking it into
+one unselectable label.
 """
 
 import re
 from html import escape
 
 from ui.theme import FONT_MONO, TYPE
-
 
 # A fence's first line is a language tag only if it looks like one. The old
 # test was "a single word with no spaces", which happily ate a line of real
@@ -24,6 +27,12 @@ def _strip_language_tag(lines: list[str]) -> list[str]:
     if lines and _LANG_TAG.match(lines[0].strip()):
         return lines[1:]
     return lines
+
+
+def _language_of(lines: list[str]) -> str:
+    if lines and _LANG_TAG.match(lines[0].strip()):
+        return lines[0].strip()
+    return ""
 
 
 def _inline(text: str, code_bg: str, link: str) -> str:
@@ -49,8 +58,8 @@ def _inline(text: str, code_bg: str, link: str) -> str:
     return text
 
 
-def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> str:
-    """Render `raw` Markdown to HTML for a QLabel."""
+def _render_prose(chunk: str, code_bg: str, link: str) -> list[str]:
+    """Headings, lists and paragraphs for one unfenced chunk."""
     out: list[str] = []
     in_list: str | None = None
 
@@ -60,10 +69,70 @@ def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> 
             out.append(f"</{in_list}>")
             in_list = None
 
-    # Split on fenced blocks; odd indices are code.
+    for line in chunk.split("\n"):
+        stripped = line.strip()
+
+        if not stripped:
+            close_list()
+            out.append('<div style="height:7px;"></div>')
+            continue
+
+        safe = _inline(escape(line), code_bg, link)
+
+        heading = re.match(r"^(#{1,4})\s+(.*)$", stripped)
+        if heading:
+            close_list()
+            level = len(heading.group(1))
+            size = {1: TYPE["title"] + 4, 2: TYPE["title"] + 2, 3: TYPE["title"]}.get(
+                level, TYPE["body"]
+            )
+            inner = _inline(escape(heading.group(2)), code_bg, link)
+            out.append(
+                f'<div style="font-size:{size}px; font-weight:700; '
+                f'margin:8px 0 3px 0;">{inner}</div>'
+            )
+            continue
+
+        bullet = re.match(r"^[-*+]\s+(.*)$", stripped)
+        if bullet:
+            if in_list != "ul":
+                close_list()
+                out.append('<ul style="margin:3px 0 3px 18px;">')
+                in_list = "ul"
+            out.append(f"<li>{_inline(escape(bullet.group(1)), code_bg, link)}</li>")
+            continue
+
+        numbered = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
+        if numbered:
+            if in_list != "ol":
+                close_list()
+                out.append('<ol style="margin:3px 0 3px 18px;">')
+                in_list = "ol"
+            out.append(f"<li>{_inline(escape(numbered.group(2)), code_bg, link)}</li>")
+            continue
+
+        close_list()
+        out.append(f"<div>{safe}</div>")
+
+    close_list()
+    return out
+
+
+def prose_to_html(raw: str, text_color: str, code_bg: str, link: str) -> str:
+    """Render one unfenced chunk for a bubble's text segment."""
+    body = "".join(_render_prose(raw.strip("\n"), code_bg, link))
+    return f'<div style="color:{text_color};">{body}</div>'
+
+
+def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> str:
+    """Render the whole of `raw`, fenced code included, into one label.
+
+    Still used where a single label is wanted (and by the tests). The chat
+    bubble uses `segments()` instead so code blocks become widgets.
+    """
+    out: list[str] = []
     for i, chunk in enumerate(raw.split("```")):
         if i % 2 == 1:
-            close_list()
             lines = _strip_language_tag(chunk.split("\n"))
             body = escape("\n".join(lines).strip("\n"))
             out.append(
@@ -73,54 +142,27 @@ def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> 
                 f'margin:9px 11px; white-space:pre;">{body}</pre></div>'
             )
             continue
-
-        for line in chunk.split("\n"):
-            stripped = line.strip()
-
-            if not stripped:
-                close_list()
-                out.append('<div style="height:7px;"></div>')
-                continue
-
-            safe = _inline(escape(line), code_bg, link)
-
-            heading = re.match(r"^(#{1,4})\s+(.*)$", stripped)
-            if heading:
-                close_list()
-                level = len(heading.group(1))
-                size = {1: TYPE["title"] + 4, 2: TYPE["title"] + 2, 3: TYPE["title"]}.get(
-                    level, TYPE["body"]
-                )
-                inner = _inline(escape(heading.group(2)), code_bg, link)
-                out.append(
-                    f'<div style="font-size:{size}px; font-weight:700; '
-                    f'margin:8px 0 3px 0;">{inner}</div>'
-                )
-                continue
-
-            bullet = re.match(r"^[-*+]\s+(.*)$", stripped)
-            if bullet:
-                if in_list != "ul":
-                    close_list()
-                    out.append('<ul style="margin:3px 0 3px 18px;">')
-                    in_list = "ul"
-                out.append(f"<li>{_inline(escape(bullet.group(1)), code_bg, link)}</li>")
-                continue
-
-            numbered = re.match(r"^(\d+)[.)]\s+(.*)$", stripped)
-            if numbered:
-                if in_list != "ol":
-                    close_list()
-                    out.append('<ol style="margin:3px 0 3px 18px;">')
-                    in_list = "ol"
-                out.append(f"<li>{_inline(escape(numbered.group(2)), code_bg, link)}</li>")
-                continue
-
-            close_list()
-            out.append(f"<div>{safe}</div>")
-
-    close_list()
+        out.extend(_render_prose(chunk, code_bg, link))
     return f'<div style="color:{text_color};">' + "".join(out) + "</div>"
+
+
+def segments(raw: str) -> list[tuple[str, str, str]]:
+    """Split a reply into ("text"|"code", language, content) pieces.
+
+    An odd number of fences means the model is still mid-block — the last
+    piece comes back as code anyway, so a block being typed out looks like a
+    block rather than suddenly becoming one when it closes.
+    """
+    out: list[tuple[str, str, str]] = []
+    for i, chunk in enumerate(raw.split("```")):
+        if i % 2 == 1:
+            lines = chunk.split("\n")
+            language = _language_of(lines)
+            body = "\n".join(_strip_language_tag(lines)).strip("\n")
+            out.append(("code", language, body))
+        elif chunk.strip():
+            out.append(("text", "", chunk.strip("\n")))
+    return out
 
 
 def measure_lines(raw: str) -> list[tuple[str, bool]]:

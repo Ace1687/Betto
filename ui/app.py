@@ -18,10 +18,13 @@ from PyQt6.QtGui import QKeySequence, QShortcut, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -31,11 +34,36 @@ from brains import llm
 from brains.engine import Engine
 from config import config
 from memory.chats import ChatStore
-from ui import icons
-from ui.theme import PALETTES, SPACE, stylesheet
-from ui.widgets import ChatBubble, ChatRow, ListRow, MessageRow, TypingIndicator
+from ui import icons, motion
+from ui.theme import DURATION, PALETTES, SIDEBAR_WIDTH, SPACE, stylesheet
+from ui.widgets import (
+    ChatBubble,
+    ChatRow,
+    ExampleCard,
+    ListRow,
+    MessageRow,
+    TypingIndicator,
+)
 
 AUTO_LABEL = "Auto"
+
+# Shown on an empty conversation instead of a wall of instructions. Each one
+# is a real thing Betto does, in the phrasing it actually handles, so the
+# first message someone sends is one that works.
+EXAMPLES = [
+    (
+        "Explain something",
+        "explain how a servo motor works",
+    ),
+    (
+        "Write code",
+        "write a python script that renames every file in a folder",
+    ),
+    (
+        "Remember a detail",
+        "remember my biology exam is worth 40 percent",
+    ),
+]
 
 
 # Threads are deliberately unparented and held here instead.
@@ -70,13 +98,8 @@ def discard(widget) -> None:
     widget.hide()
     widget.deleteLater()
 
-WELCOME = (
-    "Betto is ready. Ask anything, or try “add task finish accounting revision”, "
-    "“remember my exam is on the 14th”, or “search latest Ollama models”.\n\n"
-    "The model picker is on Auto: Betto reads each message and chooses the "
-    "brain itself — a coding model for code, a faster one for short replies. "
-    "Pick a specific model to override it."
-)
+# The welcome paragraph this replaced asked the reader to retype three
+# examples. show_first_run() makes them clickable instead.
 
 
 class BackendProbe(QObject):
@@ -160,7 +183,10 @@ class BettoWindow(QWidget):
         self.engine = Engine()
         self.chats = ChatStore()
         self.palette_ = PALETTES[config.theme]
-        self.reduced_motion = False
+        # Read from the OS (Windows: Accessibility > Visual effects >
+        # Animation effects), overridable from config. It used to be set
+        # to False here and never read from anything.
+        self.reduced_motion = motion.reduced_motion()
         self.thread: QThread | None = None
         self.worker: ChatWorker | None = None
         self.active_bubble: ChatBubble | None = None
@@ -168,6 +194,11 @@ class BettoWindow(QWidget):
         self.last_prompt = ""
         self._buffer = ""
         self._closing = False
+        self._chat_rows: dict = {}
+        self._empty_hint = None
+        self._first_run = None
+        self._chat_filter = ""
+        self._sidebar_anim = None
 
         # Streamed tokens are painted on a timer rather than per token.
         self._paint_timer = QTimer(self)
@@ -186,7 +217,7 @@ class BettoWindow(QWidget):
         self._shortcuts()
         self.apply_theme(config.theme)
 
-        self.add_message(WELCOME, "system")
+        self.show_first_run()
         self.refresh_sidebar()
         self.refresh_chats()
         QTimer.singleShot(150, self.check_backend)
@@ -207,6 +238,7 @@ class BettoWindow(QWidget):
         body.addWidget(self._build_chat(), 1)
         body_wrap = QWidget()
         body_wrap.setLayout(body)
+        self.body_wrap = body_wrap
         root.addWidget(body_wrap, 1)
 
         root.addWidget(self._build_composer())
@@ -277,7 +309,12 @@ class BettoWindow(QWidget):
     def _build_sidebar(self) -> QWidget:
         self.sidebar = QWidget()
         self.sidebar.setObjectName("sidebar")
-        self.sidebar.setFixedWidth(272)
+        # A fixed width can't be animated to zero; a maximum width can.
+        self.sidebar.setMinimumWidth(0)
+        self.sidebar.setMaximumWidth(SIDEBAR_WIDTH)
+        self.sidebar.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+        )
 
         outer = QVBoxLayout(self.sidebar)
         outer.setContentsMargins(SPACE["lg"], SPACE["lg"], SPACE["lg"], SPACE["lg"])
@@ -293,6 +330,15 @@ class BettoWindow(QWidget):
 
         self.chat_heading = self._heading("CHATS", "memory")
         outer.addLayout(self.chat_heading)
+
+        self.search = QLineEdit()
+        self.search.setObjectName("searchBox")
+        self.search.setPlaceholderText("Search chats")
+        self.search.setAccessibleName("Search conversations")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.on_search)
+        outer.addWidget(self.search)
+
         self.chat_list = QVBoxLayout()
         self.chat_list.setSpacing(SPACE["xs"])
         outer.addLayout(self.chat_list)
@@ -315,10 +361,6 @@ class BettoWindow(QWidget):
 
         outer.addStretch(1)
 
-        self.hint = QLabel("Enter to send · Shift+Enter for a new line")
-        self.hint.setObjectName("emptyHint")
-        self.hint.setWordWrap(True)
-        outer.addWidget(self.hint)
 
         return self.sidebar
 
@@ -363,6 +405,21 @@ class BettoWindow(QWidget):
         self.transcript_layout.addWidget(self.typing_row)
 
         self.scroll.setWidget(self.transcript)
+
+        # Floats over the transcript, shown only when the view is away from
+        # the bottom. The #scrollDown style was already in theme.py.
+        self.scroll_btn = QPushButton("Jump to latest", self.scroll)
+        self.scroll_btn.setObjectName("scrollDown")
+        self.scroll_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.scroll_btn.setAccessibleName("Scroll to latest message")
+        self.scroll_btn.clicked.connect(self.scroll_to_bottom)
+        self.scroll_btn.hide()
+        self.scroll.verticalScrollBar().valueChanged.connect(
+            self._update_scroll_button
+        )
+        self.scroll.verticalScrollBar().rangeChanged.connect(
+            lambda *_: self._update_scroll_button()
+        )
         return self.scroll
 
     def _build_composer(self) -> QWidget:
@@ -382,6 +439,17 @@ class BettoWindow(QWidget):
         self.composer.textChanged.connect(self._autosize_composer)
         self.composer.installEventFilter(self)
         lay.addWidget(self.composer, 1)
+
+        self.stop_btn = QPushButton("  Stop")
+        self.stop_btn.setObjectName("stop")
+        self.stop_btn.setFixedHeight(52)
+        self.stop_btn.setMinimumWidth(96)
+        self.stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stop_btn.setToolTip("Stop generating  (Esc)")
+        self.stop_btn.setAccessibleName("Stop generating")
+        self.stop_btn.clicked.connect(self.stop_generation)
+        self.stop_btn.hide()
+        lay.addWidget(self.stop_btn)
 
         self.send_btn = QPushButton("Send")
         self.send_btn.setObjectName("send")
@@ -426,6 +494,8 @@ class BettoWindow(QWidget):
             )
 
         self.typing.apply_palette(p)
+        for row in self._chat_rows.values():
+            row.apply_palette(p)
         available = self._available_width()
         for i in range(self.transcript_layout.count()):
             item = self.transcript_layout.itemAt(i).widget()
@@ -434,13 +504,28 @@ class BettoWindow(QWidget):
                 item.fit_to(available)
 
         self.refresh_sidebar()
-        self.refresh_chats()
+        self.refresh_chats(force=True)
 
     def toggle_theme(self) -> None:
-        self.apply_theme("dark" if config.theme == "light" else "light")
+        name = "dark" if config.theme == "light" else "light"
+        self.apply_theme(name)
+        # A hard swap of every colour in the window is jarring; a short
+        # fade on the body makes it read as a change of light.
+        motion.fade_in(self.body_wrap, DURATION['slow'])
 
     def toggle_sidebar(self) -> None:
-        self.sidebar.setVisible(not self.sidebar.isVisible())
+        shown = self.sidebar.maximumWidth() > 0
+        self.sidebar.setVisible(True)
+        target = 0 if shown else SIDEBAR_WIDTH
+        self._sidebar_anim = motion.animate(
+            self.sidebar,
+            b"maximumWidth",
+            self.sidebar.maximumWidth(),
+            target,
+            DURATION["base"],
+            motion.EASE_IN_OUT,
+            on_done=lambda: self.sidebar.setVisible(target > 0),
+        )
 
     # ── status ───────────────────────────────────────────────────────────
 
@@ -519,7 +604,9 @@ class BettoWindow(QWidget):
 
     # ── messages ─────────────────────────────────────────────────────────
 
-    def add_message(self, text: str, role: str) -> ChatBubble:
+    def add_message(self, text: str, role: str, animate: bool = True) -> ChatBubble:
+        if role != "system":
+            self.hide_first_run()
         bubble = ChatBubble(text, role, self.palette_)
         row = MessageRow(bubble, role)
         bubble.row = row
@@ -527,8 +614,66 @@ class BettoWindow(QWidget):
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
         row.fit_to(self._available_width())
+        if animate:
+            # Fade, not slide: a slide would fight the scroll that is
+            # happening at the same moment.
+            motion.fade_in(row, DURATION["fast"])
         QTimer.singleShot(10, self.scroll_to_bottom)
         return bubble
+
+    # ── empty conversation ───────────────────────────────────────────────
+
+    def show_first_run(self) -> None:
+        """What an empty conversation shows.
+
+        This replaced a paragraph of instructions in a system bubble. Three
+        things you can click beat three things you have to read and then
+        retype, and each one is phrased the way Betto actually parses it,
+        so a first message lands rather than being misrouted.
+        """
+        if self._first_run is not None:
+            return
+        panel = QWidget()
+        # Cap the measure. Left to itself this ran the full width of the
+        # window, which put the blurb on one 140-character line.
+        panel.setMaximumWidth(620)
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, SPACE["2xl"], 0, SPACE["md"])
+        column.setSpacing(SPACE["sm"])
+
+        title = QLabel("What are we working on?")
+        title.setObjectName("firstRunTitle")
+        column.addWidget(title)
+
+        blurb = QLabel(
+            "Everything runs on this machine - no cloud, no API keys. "
+            "Betto reads each message and picks a model for it."
+        )
+        blurb.setObjectName("firstRunBlurb")
+        blurb.setWordWrap(True)
+        column.addWidget(blurb)
+        column.addSpacing(SPACE["sm"])
+
+        for label, prompt in EXAMPLES:
+            card = ExampleCard(label, prompt, self.palette_)
+            card.chosen.connect(self.on_send)
+            column.addWidget(card)
+
+        hint = QLabel("Enter to send \u00b7 Shift+Enter for a new line")
+        hint.setObjectName("emptyHint")
+        column.addSpacing(SPACE["xs"])
+        column.addWidget(hint)
+
+        self._first_run = panel
+        self.transcript_layout.insertWidget(0, panel)
+        motion.fade_in(panel, DURATION["slow"])
+
+    def hide_first_run(self) -> None:
+        if self._first_run is None:
+            return
+        panel, self._first_run = self._first_run, None
+        self.transcript_layout.removeWidget(panel)
+        discard(panel)
 
     def _available_width(self) -> int:
         m = self.transcript_layout.contentsMargins()
@@ -545,12 +690,42 @@ class BettoWindow(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.relayout_bubbles()
+        self._place_scroll_button()
+        self._update_scroll_button()
 
     def scroll_to_bottom(self) -> None:
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())
 
+    # Far enough from the bottom that the button isn't flickering in and
+    # out while a reply streams.
+    AWAY_FROM_BOTTOM = 140
+
+    def _near_bottom(self) -> bool:
+        bar = self.scroll.verticalScrollBar()
+        return bar.value() > bar.maximum() - self.AWAY_FROM_BOTTOM
+
+    def _update_scroll_button(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        bar = self.scroll.verticalScrollBar()
+        show = bar.maximum() > 0 and not self._near_bottom()
+        if show == self.scroll_btn.isVisible():
+            return
+        self.scroll_btn.setVisible(show)
+        if show:
+            self._place_scroll_button()
+            motion.fade_in(self.scroll_btn, DURATION["fast"])
+
+    def _place_scroll_button(self) -> None:
+        self.scroll_btn.adjustSize()
+        viewport = self.scroll.viewport()
+        x = (viewport.width() - self.scroll_btn.width()) // 2
+        y = viewport.height() - self.scroll_btn.height() - SPACE['lg']
+        self.scroll_btn.move(max(0, x), max(0, y))
+
     def clear_transcript(self) -> None:
+        self.hide_first_run()
         for i in reversed(range(self.transcript_layout.count())):
             w = self.transcript_layout.itemAt(i).widget()
             if isinstance(w, MessageRow):
@@ -582,7 +757,7 @@ class BettoWindow(QWidget):
         self.conversation_id = self.chats.create()
         self.engine.clear_history()
         self.clear_transcript()
-        self.add_message(WELCOME, "system")
+        self.show_first_run()
         self.last_prompt = ""
         self.refresh_chats()
 
@@ -675,6 +850,7 @@ class BettoWindow(QWidget):
         self.set_status("Routing", "thinking")
         self.send_btn.setEnabled(False)
         self.send_btn.setText("…")
+        self.stop_btn.show()
         self.typing.set_reduced_motion(self.reduced_motion)
         self.typing_row.show()
         self.typing.start()
@@ -738,6 +914,7 @@ class BettoWindow(QWidget):
             self.typing_row.hide()
             self.set_status("Replying", "thinking")
             self.active_bubble = self.add_message("", "assistant")
+            self.active_bubble.begin_streaming()
             plan = self.current_plan
             if plan is not None:
                 # Local until a cloud brain exists; the flag is already threaded
@@ -755,10 +932,11 @@ class BettoWindow(QWidget):
         if self.active_bubble is None:
             return
         self.active_bubble.set_text(self._buffer)
-        bar = self.scroll.verticalScrollBar()
         # only auto-follow if the user hasn't scrolled up to read something
-        if bar.value() > bar.maximum() - 140:
+        if self._near_bottom():
             self.scroll_to_bottom()
+        else:
+            self._update_scroll_button()
 
     def on_reply_failed(self, message: str) -> None:
         if getattr(self, "_closing", False):
@@ -776,6 +954,11 @@ class BettoWindow(QWidget):
             return
         self._paint_timer.stop()
         self._flush_tokens()
+        if self.active_bubble is not None:
+            # Measurement can settle properly now the text has stopped
+            # changing.
+            self.active_bubble.end_streaming()
+            self.active_bubble.row.fit_to(self._available_width())
         self.typing.stop()
         self.typing_row.hide()
         if self._buffer:
@@ -816,6 +999,7 @@ class BettoWindow(QWidget):
         self.active_bubble = None
         self.send_btn.setEnabled(True)
         self.send_btn.setText("Send")
+        self.stop_btn.hide()
 
     # ── sidebar data ─────────────────────────────────────────────────────
 
@@ -823,27 +1007,77 @@ class BettoWindow(QWidget):
         self._fill(self.task_list, self.engine.tasks.list("pending"), "task")
         self._fill(self.mem_list, self.engine.memory.recent(5), "memory")
 
-    def refresh_chats(self) -> None:
-        while self.chat_list.count():
-            discard(self.chat_list.takeAt(0).widget())
+    def on_search(self, text: str) -> None:
+        self._chat_filter = text.strip()
+        self.refresh_chats(force=True)
 
-        rows = [c for c in self.chats.list(12) if c["n"] or c["id"] == self.conversation_id]
+    def _visible_chats(self) -> list[dict]:
+        if self._chat_filter:
+            # Matches titles and message bodies, so you can find a chat by
+            # something said in it rather than only by its first line.
+            return self.chats.search(self._chat_filter, 20)
+        # An empty conversation is not listed, even the open one: a row
+        # saying "New chat" directly under the New chat button reads as a
+        # duplicate, and it earns its place the moment it has a message.
+        return [c for c in self.chats.list(12) if c["n"]]
+
+    def refresh_chats(self, force: bool = False) -> None:
+        """Reconcile the sidebar list against the database.
+
+        This used to tear every row down and rebuild it, which threw away
+        hover state and made the list blink on every single message. Rows
+        are now matched by id: existing ones are updated in place, and only
+        genuinely new or gone rows are created or removed.
+        """
+        if force:
+            while self.chat_list.count():
+                discard(self.chat_list.takeAt(0).widget())
+            self._chat_rows = {}
+
+        rows = self._visible_chats()
+        wanted = [c["id"] for c in rows]
+
+        for chat_id in list(self._chat_rows):
+            if chat_id not in wanted:
+                row = self._chat_rows.pop(chat_id)
+                self.chat_list.removeWidget(row)
+                discard(row)
+
+        if self._empty_hint is not None:
+            self.chat_list.removeWidget(self._empty_hint)
+            discard(self._empty_hint)
+            self._empty_hint = None
+
         if not rows:
-            empty = QLabel("No conversations yet")
-            empty.setObjectName("emptyHint")
-            self.chat_list.addWidget(empty)
+            self._empty_hint = QLabel(
+                "Nothing matches that" if self._chat_filter
+                else "No conversations yet"
+            )
+            self._empty_hint.setObjectName("emptyHint")
+            self._empty_hint.setWordWrap(True)
+            self.chat_list.addWidget(self._empty_hint)
             return
 
-        for c in rows:
-            row = ChatRow(
-                c["id"],
-                c["title"],
-                self.palette_,
-                active=c["id"] == self.conversation_id,
-            )
-            row.opened.connect(self.open_chat)
-            row.removed.connect(self.delete_chat)
-            self.chat_list.addWidget(row)
+        for position, c in enumerate(rows):
+            row = self._chat_rows.get(c["id"])
+            if row is None:
+                row = ChatRow(
+                    c["id"],
+                    c["title"],
+                    self.palette_,
+                    active=c["id"] == self.conversation_id,
+                )
+                row.opened.connect(self.open_chat)
+                row.removed.connect(self.delete_chat)
+                self._chat_rows[c["id"]] = row
+                self.chat_list.insertWidget(position, row)
+                motion.fade_in(row, DURATION["fast"])
+            else:
+                row.set_title(c["title"])
+                row.set_active(c["id"] == self.conversation_id)
+                if self.chat_list.indexOf(row) != position:
+                    self.chat_list.removeWidget(row)
+                    self.chat_list.insertWidget(position, row)
 
     def _fill(self, layout: QVBoxLayout, items: list[dict], kind: str) -> None:
         while layout.count():

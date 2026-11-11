@@ -108,8 +108,12 @@ TYPE = {
     "tiny": 11,
 }
 
-# Motion — short, purposeful. Matches the 150-300ms guidance.
-DURATION = {"fast": 120, "base": 180, "slow": 260}
+# Motion - short and purposeful, inside the 150-250ms band. Anything
+# slower than this reads as the app lagging rather than as polish.
+DURATION = {"fast": 120, "base": 180, "slow": 240}
+
+# One side-panel width, used by the layout and by the slide animation.
+SIDEBAR_WIDTH = 272
 
 
 def stylesheet(p: Palette) -> str:
@@ -335,5 +339,90 @@ QComboBox QAbstractItemView {{
     selection-background-color: {p.primary_soft};
     selection-color: {p.text};
     outline: none;
+}}
+/* ── sidebar search ───────────────────────────────────────────────── */
+QLineEdit#searchBox {{
+    background: {p.surface};
+    color: {p.text};
+    border: 1px solid {p.border_strong};
+    border-radius: {RADIUS['sm']}px;
+    padding: 6px 9px;
+    font-size: {TYPE['small']}px;
+    selection-background-color: {p.primary_soft};
+    selection-color: {p.text};
+}}
+QLineEdit#searchBox:focus {{ border-color: {p.primary}; }}
+
+/* ── code blocks ──────────────────────────────────────────────────── */
+QWidget#codeBlock {{
+    background: {p.surface_alt};
+    border: 1px solid {p.border};
+    border-radius: {RADIUS['sm']}px;
+}}
+QLabel#codeLang {{
+    color: {p.text_faint};
+    font-family: {FONT_MONO};
+    font-size: {TYPE['tiny']}px;
+    letter-spacing: 0.6px;
+}}
+QLabel#codeBody {{
+    color: {p.text};
+    font-family: {FONT_MONO};
+    font-size: {TYPE['small']}px;
+    background: transparent;
+}}
+QPushButton#codeCopy {{
+    background: transparent;
+    color: {p.text_muted};
+    border: 1px solid {p.border_strong};
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: {TYPE['tiny']}px;
+}}
+QPushButton#codeCopy:hover {{
+    color: {p.primary};
+    border-color: {p.primary};
+}}
+
+/* ── stop button, shown only while a reply is streaming ───────────── */
+QPushButton#stop {{
+    background: {p.surface};
+    color: {p.danger};
+    border: 1.5px solid {p.danger};
+    border-radius: {RADIUS['lg']}px;
+    padding: 0 16px;
+    font-weight: 700;
+    font-size: {TYPE['small']}px;
+}}
+QPushButton#stop:hover {{ background: {p.surface_alt}; }}
+
+/* ── first run ────────────────────────────────────────────────────── */
+QLabel#firstRunTitle {{
+    font-family: {FONT_DISPLAY};
+    font-size: 30px;
+    font-weight: 600;
+    color: {p.text};
+}}
+QLabel#firstRunBlurb {{
+    color: {p.text_muted};
+    font-size: {TYPE['body']}px;
+}}
+QPushButton#exampleCard {{
+    background: {p.surface};
+    color: {p.text};
+    border: 1px solid {p.border_strong};
+    border-radius: {RADIUS['md']}px;
+    padding: 13px 15px;
+    font-size: {TYPE['small']}px;
+    text-align: left;
+}}
+QPushButton#exampleCard:hover {{
+    border-color: {p.primary};
+    background: {p.surface_alt};
+}}
+QPushButton#exampleCard:pressed {{ background: {p.surface_alt}; }}
+QLabel#timestamp {{
+    color: {p.text_faint};
+    font-size: {TYPE['tiny']}px;
 }}
 """

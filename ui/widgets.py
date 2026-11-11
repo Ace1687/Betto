@@ -1,8 +1,9 @@
-"""Custom widgets: chat bubbles, the typing indicator, and sidebar rows."""
+"""Custom widgets: chat bubbles, code blocks, the typing indicator, sidebar rows."""
 
 import re
+from datetime import datetime
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -25,42 +26,141 @@ from PyQt6.QtWidgets import (
 from ui import icons, markdown
 from ui.theme import FONT_MONO, RADIUS, SPACE, TYPE, Palette
 
-# Cheap pre-check: skip the Markdown renderer entirely for plain prose.
-_MARKUP = re.compile(r"(```|`[^`]+`|\*\*|^\s*[-*+]\s|^\s*\d+[.)]\s|^#{1,4}\s|\[.+?\]\()", re.M)
+
+def _mono_metrics() -> QFontMetrics:
+    """Metrics for the face code actually renders in.
+
+    setPixelSize, not QFont(family, size): that second argument is a *point*
+    size, so 12 became roughly 16px and every code bubble was measured about a
+    third wider than it draws.
+    """
+    font = QFont(FONT_MONO.split(",")[0].strip('"'))
+    font.setPixelSize(TYPE["small"])
+    return QFontMetrics(font)
+
+
+class CodeBlock(QWidget):
+    """A fenced code block: language, a copy button, and selectable text.
+
+    Rendered as a widget rather than baked into the bubble's HTML so the code
+    can be copied on its own. Copying a whole reply to get at six lines of
+    Python is the single most annoying thing about a chat UI that doesn't do
+    this.
+    """
+
+    def __init__(self, code: str, language: str, palette: Palette, parent=None):
+        super().__init__(parent)
+        self.setObjectName("codeBlock")
+        # Without this a QWidget subclass ignores background and border
+        # from the stylesheet entirely, so the block was invisible -
+        # just mono text floating in the bubble.
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._code = code
+        self._language = language
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(11, 6, 7, 2)
+        header.setSpacing(SPACE["sm"])
+        self.lang_label = QLabel((language or "code").lower())
+        self.lang_label.setObjectName("codeLang")
+        header.addWidget(self.lang_label)
+        header.addStretch(1)
+        self.copy_btn = QPushButton("Copy")
+        self.copy_btn.setObjectName("codeCopy")
+        self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_btn.setToolTip("Copy this block")
+        self.copy_btn.setAccessibleName("Copy code block")
+        self.copy_btn.clicked.connect(self._copy)
+        header.addWidget(self.copy_btn)
+        outer.addLayout(header)
+
+        self.body = QLabel()
+        self.body.setObjectName("codeBody")
+        self.body.setTextFormat(Qt.TextFormat.PlainText)
+        self.body.setWordWrap(True)
+        self.body.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        self.body.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+        )
+        self.body.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
+        )
+        body_wrap = QHBoxLayout()
+        body_wrap.setContentsMargins(11, 0, 11, 10)
+        body_wrap.addWidget(self.body)
+        outer.addLayout(body_wrap)
+
+        self.set_code(code, language)
+
+    def set_code(self, code: str, language: str) -> None:
+        self._code = code
+        self._language = language
+        self.lang_label.setText((language or "code").lower())
+        self.body.setText(code)
+
+    def code(self) -> str:
+        return self._code
+
+    def natural_width(self) -> int:
+        fm = _mono_metrics()
+        longest = max(
+            (fm.horizontalAdvance(line) for line in self._code.split("\n")), default=0
+        )
+        header = (
+            self.lang_label.fontMetrics().horizontalAdvance(self.lang_label.text())
+            + 70
+        )
+        return max(longest, header) + 24  # body margins
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText(self._code)
+        self.copy_btn.setText("Copied")
+        revert = QTimer(self.copy_btn)
+        revert.setSingleShot(True)
+        revert.timeout.connect(lambda: self.copy_btn.setText("Copy"))
+        revert.start(1400)
 
 
 class ChatBubble(QWidget):
     """One message. Paints its own rounded background so user bubbles can
-    carry a gradient, which a plain stylesheet can't do per-instance."""
+    carry a gradient, which a plain stylesheet can't do per-instance.
+
+    The content is a stack of segments - prose labels and CodeBlock widgets -
+    rebuilt only when the *shape* of the reply changes. While a reply streams,
+    that happens a handful of times (each time a fence opens or closes), not on
+    every repaint.
+    """
 
     def __init__(self, text: str, role: str, palette: Palette, parent=None):
         super().__init__(parent)
         self.role = role
         self.palette_ = palette
         self._radius = RADIUS["lg"]
-        self._cap = 600  # replaced by the row's resizeEvent on first layout
+        self._cap = 600  # replaced by the row's first layout pass
         self._raw = text
+        self._signature: list[tuple[str, str]] = []
+        self._segment_widgets: list[QWidget] = []
+        self._last_inner = 0
+        self._grow_only = False
+        self.created = datetime.now()
 
-        self.label = QLabel()
-        self.label.setWordWrap(True)
-        self.label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard
-        )
-        self.label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum
-        )
         if role == "system":
-            # A note about the app, not something anyone said — lighter and centred.
+            # A note about the app, not something anyone said.
             self._radius = RADIUS["md"]
-            self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        layout = QVBoxLayout(self)
+        self._stack = QVBoxLayout(self)
         pad = (14, 9, 14, 10) if role == "system" else (16, 11, 16, 12)
-        layout.setContentsMargins(*pad)
-        layout.addWidget(self.label)
-        self._render()
+        self._stack.setContentsMargins(*pad)
+        self._stack.setSpacing(SPACE["xs"])
 
+        self._render()
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Minimum)
         self.apply_palette(palette)
 
@@ -71,21 +171,87 @@ class ChatBubble(QWidget):
             shadow.setColor(QColor(0, 0, 0, palette.shadow_alpha))
             self.setGraphicsEffect(shadow)
 
-    def apply_palette(self, p: Palette) -> None:
-        self.palette_ = p
+    # ── content ──────────────────────────────────────────────────────────
+
+    def _segments(self) -> list[tuple[str, str, str]]:
+        if self.role != "assistant":
+            # A user's own text stays literal: rendering it would mangle
+            # anything they typed with asterisks or backticks in it.
+            return [("text", "", self._raw)]
+        return markdown.segments(self._raw) or [("text", "", self._raw)]
+
+    def _new_prose_label(self) -> QLabel:
+        label = QLabel()
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.TextSelectableByKeyboard
+        )
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        if self.role == "system":
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setOpenExternalLinks(True)
+        return label
+
+    def _style_prose(self, label: QLabel) -> None:
+        p = self.palette_
         if self.role == "user":
             fg, size = p.on_user_bubble, TYPE["body"]
         elif self.role == "system":
             fg, size = p.text_muted, TYPE["small"]
         else:
             fg, size = p.text, TYPE["body"]
-        self.label.setStyleSheet(
+        label.setStyleSheet(
             f"color: {fg}; background: transparent; font-size: {size}px;"
         )
-        # Rendered Markdown carries palette colours inline, so it has to be
-        # rebuilt when the theme changes.
-        if getattr(self, "_raw", None) is not None:
-            self._render()
+
+    def _fill_prose(self, label: QLabel, content: str) -> None:
+        p = self.palette_
+        if self.role == "user" or not _has_markup(content):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setText(content)
+            return
+        label.setTextFormat(Qt.TextFormat.RichText)
+        label.setText(
+            markdown.prose_to_html(content, p.text, p.surface_alt, p.primary)
+        )
+
+    def _render(self) -> None:
+        segments = self._segments()
+        signature = [(kind, lang) for kind, lang, _ in segments]
+
+        if signature == self._signature and len(self._segment_widgets) == len(segments):
+            # Same shape - just push the new text into the existing widgets.
+            for widget, (kind, lang, content) in zip(self._segment_widgets, segments):
+                if kind == "code":
+                    widget.set_code(content, lang)
+                else:
+                    self._fill_prose(widget, content)
+            return
+
+        for widget in self._segment_widgets:
+            widget.hide()
+            widget.deleteLater()
+        self._segment_widgets = []
+
+        for kind, lang, content in segments:
+            if kind == "code":
+                widget = CodeBlock(content, lang, self.palette_, self)
+            else:
+                widget = self._new_prose_label()
+                self._style_prose(widget)
+                self._fill_prose(widget, content)
+            self._stack.addWidget(widget)
+            self._segment_widgets.append(widget)
+
+        self._signature = signature
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        # Rendered Markdown carries palette colours inline, so segments have to
+        # be rebuilt when the theme changes.
+        self._signature = []
+        self._render()
         self.update()
 
     def set_text(self, text: str) -> None:
@@ -96,71 +262,67 @@ class ChatBubble(QWidget):
     def text(self) -> str:
         return self._raw
 
-    # ── rendering ────────────────────────────────────────────────────────
+    def code_blocks(self) -> list[str]:
+        return [w.code() for w in self._segment_widgets if isinstance(w, CodeBlock)]
 
-    def _has_markup(self) -> bool:
-        return bool(_MARKUP.search(self._raw))
-
-    def _render(self) -> None:
-        """Markdown for assistant replies; user text stays literal.
-
-        Rendering a user's own message would mangle anything they typed with
-        asterisks or backticks in it.
-        """
-        if self.role == "user" or not self._has_markup():
-            self.label.setTextFormat(Qt.TextFormat.PlainText)
-            self.label.setText(self._raw)
-            return
-
-        p = self.palette_
-        self.label.setTextFormat(Qt.TextFormat.RichText)
-        self.label.setText(
-            markdown.to_html(self._raw, p.text, p.surface_alt, p.border, p.primary)
-        )
-
-    def _code_lines(self) -> list[tuple[str, bool]]:
-        """Every line with a flag for whether it is code, for width measuring."""
-        return markdown.measure_lines(self._raw)
+    def base_metrics(self) -> QFontMetrics:
+        for widget in self._segment_widgets:
+            if isinstance(widget, QLabel):
+                return widget.fontMetrics()
+        return self.fontMetrics()
 
     # ── sizing ───────────────────────────────────────────────────────────
     #
     # A word-wrapped QLabel reports a poor width hint, so a layout hands it
     # far less room than is available and the text wraps early. Rather than
-    # fight the hint, pin the label to an explicit width: short messages get
+    # fight the hint, pin the content to an explicit width: short messages get
     # a narrow bubble, long ones run to the cap, and the wrapped height then
     # comes out right on its own.
 
+    def begin_streaming(self) -> None:
+        """While tokens arrive, the bubble may grow but never shrink.
+
+        Re-measuring from scratch each frame made the bubble twitch narrower
+        and wider as words landed, which read as the whole window being
+        unstable.
+        """
+        self._grow_only = True
+
+    def end_streaming(self) -> None:
+        self._grow_only = False
+
+    def _natural_width(self) -> int:
+        fm = self.base_metrics()
+        widest = 0
+        for widget, (kind, _lang, content) in zip(
+            self._segment_widgets, self._segments()
+        ):
+            if isinstance(widget, CodeBlock):
+                widest = max(widest, widget.natural_width())
+            else:
+                widest = max(
+                    widest,
+                    max(
+                        (fm.horizontalAdvance(line) for line in content.split("\n")),
+                        default=0,
+                    ),
+                )
+        return widest
+
     def fit(self, cap: int) -> None:
-        """Size the bubble to its text, never wider than `cap`."""
+        """Size the bubble to its content, never wider than `cap`."""
         self._cap = cap
-        m = self.layout().contentsMargins()
+        m = self._stack.contentsMargins()
         pad_w = m.left() + m.right()
 
-        fm = self.label.fontMetrics()
-        if self.role != "user" and self._has_markup():
-            # Measure code lines in the monospace face they'll actually render
-            # in, otherwise long code wraps and the indentation is ruined.
-            # setPixelSize, not QFont(family, size): the second argument is a
-            # *point* size, so 12 became ~16px and every code bubble was
-            # measured about a third wider than it renders.
-            mono_font = QFont(FONT_MONO.split(",")[0].strip('"'))
-            mono_font.setPixelSize(TYPE["small"])
-            mono = QFontMetrics(mono_font)
-            natural = max(
-                (
-                    (mono if is_code else fm).horizontalAdvance(line)
-                    for line, is_code in self._code_lines()
-                ),
-                default=0,
-            )
-        else:
-            natural = max(
-                (fm.horizontalAdvance(line) for line in self._raw.split("\n")),
-                default=0,
-            )
         # +2px guards against the advance rounding a hair under what wrapping needs
-        inner = max(1, min(natural + 2, cap - pad_w))
-        self.label.setFixedWidth(inner)
+        inner = max(1, min(self._natural_width() + 2, cap - pad_w))
+        if self._grow_only:
+            inner = min(max(inner, self._last_inner), max(1, cap - pad_w))
+        self._last_inner = inner
+
+        for widget in self._segment_widgets:
+            widget.setFixedWidth(inner)
         self.setFixedWidth(inner + pad_w)
         self.updateGeometry()
 
@@ -191,12 +353,25 @@ class ChatBubble(QWidget):
         painter.end()
 
 
+# Cheap pre-check: skip the Markdown renderer entirely for plain prose.
+_MARKUP = re.compile(
+    r"(```|`[^`]+`|\*\*|^\s*[-*+]\s|^\s*\d+[.)]\s|^#{1,4}\s|\[.+?\]\()", re.M
+)
+
+
+def _has_markup(text: str) -> bool:
+    return bool(_MARKUP.search(text))
+
+
 class MessageRow(QWidget):
     """Aligns a bubble left (assistant) or right (user) with a max width.
 
     Assistant rows carry a small attribution line naming which brain
     answered. Without it, a quality drop from a fallback model is
     indistinguishable from the app getting worse.
+
+    The footer - attribution, Copy, Retry, timestamp - only appears on hover,
+    so a long transcript reads as messages rather than as rows of controls.
     """
 
     regenerate = pyqtSignal()
@@ -204,39 +379,57 @@ class MessageRow(QWidget):
     def __init__(self, bubble: ChatBubble, role: str, parent=None):
         super().__init__(parent)
         self.bubble = bubble
+        self.role = role
         self.source_label: QLabel | None = None
         self.copy_btn: QPushButton | None = None
+        self.time_label: QLabel | None = None
+        self._hover_widgets: list[QWidget] = []
 
         column = QVBoxLayout()
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(3)
         column.addWidget(bubble)
 
-        if role == "assistant":
+        if role in ("assistant", "user"):
             footer = QHBoxLayout()
-            footer.setContentsMargins(6, 0, 0, 0)
+            footer.setContentsMargins(6, 0, 6, 0)
             footer.setSpacing(SPACE["sm"])
 
-            self.source_label = QLabel("")
-            self.source_label.setObjectName("attribution")
-            self.source_label.hide()
-            footer.addWidget(self.source_label)
+            if role == "user":
+                footer.addStretch(1)
 
-            self.copy_btn = QPushButton("Copy")
-            self.copy_btn.setObjectName("msgAction")
-            self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.copy_btn.setToolTip("Copy this reply")
-            self.copy_btn.clicked.connect(self._copy)
-            footer.addWidget(self.copy_btn)
+            if role == "assistant":
+                self.source_label = QLabel("")
+                self.source_label.setObjectName("attribution")
+                self.source_label.hide()
+                footer.addWidget(self.source_label)
 
-            self.regen_btn = QPushButton("Retry")
-            self.regen_btn.setObjectName("msgAction")
-            self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            self.regen_btn.setToolTip("Answer again")
-            self.regen_btn.clicked.connect(lambda: self.regenerate.emit())
-            footer.addWidget(self.regen_btn)
+                self.copy_btn = QPushButton("Copy")
+                self.copy_btn.setObjectName("msgAction")
+                self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.copy_btn.setToolTip("Copy this reply")
+                self.copy_btn.clicked.connect(self._copy)
+                footer.addWidget(self.copy_btn)
 
-            footer.addStretch(1)
+                self.regen_btn = QPushButton("Retry")
+                self.regen_btn.setObjectName("msgAction")
+                self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.regen_btn.setToolTip("Answer again")
+                self.regen_btn.clicked.connect(lambda: self.regenerate.emit())
+                footer.addWidget(self.regen_btn)
+                self._hover_widgets += [self.copy_btn, self.regen_btn]
+
+            self.time_label = QLabel(bubble.created.strftime("%H:%M"))
+            self.time_label.setObjectName("timestamp")
+            self.time_label.setToolTip(bubble.created.strftime("%A %d %B, %H:%M:%S"))
+            footer.addWidget(self.time_label)
+            self._hover_widgets.append(self.time_label)
+
+            if role == "assistant":
+                footer.addStretch(1)
+
+            for widget in self._hover_widgets:
+                widget.hide()
             column.addLayout(footer)
 
         layout = QHBoxLayout(self)
@@ -254,15 +447,29 @@ class MessageRow(QWidget):
             layout.addLayout(column, 0)
             layout.addStretch(1)
 
+    # ── hover ────────────────────────────────────────────────────────────
+
+    def enterEvent(self, event: QEvent) -> None:
+        for widget in self._hover_widgets:
+            widget.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        for widget in self._hover_widgets:
+            widget.hide()
+        super().leaveEvent(event)
+
     def set_source(self, name: str, local: bool = True, detail: str = "") -> None:
         """Name the brain that produced this reply, and why it was picked."""
         if self.source_label is None:
             return
-        text = f"{'local' if local else 'cloud'} · {name}"
-        self.source_label.setText(text)
+        self.source_label.setText(f"{'local' if local else 'cloud'} · {name}")
         if detail:
             self.source_label.setToolTip(detail)
-        self.source_label.show()
+        if self.underMouse():
+            self.source_label.show()
+        if self.source_label not in self._hover_widgets:
+            self._hover_widgets.insert(0, self.source_label)
 
     def _copy(self) -> None:
         QGuiApplication.clipboard().setText(self.bubble.text())
@@ -271,7 +478,7 @@ class MessageRow(QWidget):
         self.copy_btn.setText("Copied")
         # Parent the timer to the button rather than using a bare singleShot.
         # A free-floating timer outlives a deleted row and then calls setText
-        # on a destroyed C++ object, which raises RuntimeError — exactly what
+        # on a destroyed C++ object, which raises RuntimeError - exactly what
         # starting a new chat within 1.4s of pressing Copy would do.
         revert = QTimer(self.copy_btn)
         revert.setSingleShot(True)
@@ -291,7 +498,7 @@ class MessageRow(QWidget):
         settle on a stale, too-narrow cap.
         """
         bubble = self.bubble
-        fm = bubble.label.fontMetrics()
+        fm = bubble.base_metrics()
         # "0" is a representative average-width glyph in most proportional faces.
         ch = fm.horizontalAdvance("0") or 8
         limit = self.SYSTEM_CHARS if bubble.role == "system" else self.MAX_CHARS
@@ -358,27 +565,63 @@ class TypingIndicator(QWidget):
         painter.end()
 
 
-class ChatRow(QWidget):
+class HoverCard(QWidget):
+    """Shared hover/active painting for the sidebar rows."""
+
+    def __init__(self, palette: Palette, parent=None):
+        super().__init__(parent)
+        self.palette_ = palette
+        self.active = False
+        self._hover = False
+
+    def enterEvent(self, event: QEvent) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def _colours(self):
+        p = self.palette_
+        if self.active:
+            return p.surface, p.primary
+        if self._hover:
+            return p.surface, p.border_strong
+        return p.surface_alt, p.border
+
+    def paintEvent(self, event):
+        fill, line = self._colours()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
+        painter.fillPath(path, QColor(fill))
+        painter.setPen(QColor(line))
+        painter.drawPath(path)
+        painter.end()
+
+
+class ChatRow(HoverCard):
     """One saved conversation in the sidebar."""
 
     opened = pyqtSignal(int)
     removed = pyqtSignal(int)
 
     def __init__(self, chat_id: int, title: str, palette: Palette, active: bool = False):
-        super().__init__()
+        super().__init__(palette)
         self.chat_id = chat_id
-        self.palette_ = palette
         self.active = active
+        self._title = title or "New chat"
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self.label = QLabel(title or "New chat")
+        self.label = QLabel(self._title)
         self.label.setWordWrap(False)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
-        colour = palette.primary if active else palette.text
-        weight = 700 if active else 400
-        self.label.setStyleSheet(
-            f"color:{colour}; font-size:{TYPE['small']}px; font-weight:{weight};"
-        )
+        self.label.setToolTip(self._title)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 7, 6, 7)
@@ -387,7 +630,6 @@ class ChatRow(QWidget):
 
         self.del_btn = QPushButton()
         self.del_btn.setObjectName("iconBtn")
-        self.del_btn.setIcon(icons.icon("trash", palette.text_faint, 14))
         self.del_btn.setFixedSize(24, 24)
         self.del_btn.setToolTip("Delete conversation")
         self.del_btn.setAccessibleName(f"Delete conversation {chat_id}")
@@ -395,34 +637,52 @@ class ChatRow(QWidget):
         self.del_btn.clicked.connect(lambda: self.removed.emit(self.chat_id))
         layout.addWidget(self.del_btn, 0)
 
+        self.apply_palette(palette)
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        colour = p.primary if self.active else p.text
+        weight = 700 if self.active else 400
+        self.label.setStyleSheet(
+            f"color:{colour}; font-size:{TYPE['small']}px; font-weight:{weight};"
+        )
+        self.del_btn.setIcon(icons.icon("trash", p.text_faint, 14))
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        if active == self.active:
+            return
+        self.active = active
+        self.apply_palette(self.palette_)
+
+    def set_title(self, title: str) -> None:
+        title = title or "New chat"
+        if title == self._title:
+            return
+        self._title = title
+        self.label.setToolTip(title)
+        self._elide()
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.opened.emit(self.chat_id)
         super().mousePressEvent(event)
 
-    def paintEvent(self, event):
-        p = self.palette_
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
-        painter.fillPath(path, QColor(p.surface if self.active else p.surface_alt))
-        painter.setPen(QColor(p.primary if self.active else p.border))
-        painter.drawPath(path)
-        painter.end()
-
-    def resizeEvent(self, event):
-        # Elide long titles rather than stretching the sidebar.
+    def _elide(self) -> None:
+        # Elide long titles rather than stretching the sidebar. Measured from
+        # the stored title, never from the label's own (already elided) text.
         fm = self.label.fontMetrics()
         avail = max(40, self.width() - 52)
-        full = self.label.toolTip() or self.label.text()
-        self.label.setToolTip(full)
-        self.label.setText(fm.elidedText(full, Qt.TextElideMode.ElideRight, avail))
+        self.label.setText(
+            fm.elidedText(self._title, Qt.TextElideMode.ElideRight, avail)
+        )
+
+    def resizeEvent(self, event):
+        self._elide()
         super().resizeEvent(event)
 
 
-class ListRow(QWidget):
+class ListRow(HoverCard):
     """A task or memory line in the sidebar, with an inline action button."""
 
     actioned = pyqtSignal(int)
@@ -436,23 +696,21 @@ class ListRow(QWidget):
         kind: str = "task",
         parent=None,
     ):
-        super().__init__(parent)
+        super().__init__(palette, parent)
         self.item_id = item_id
         self.kind = kind
-        self.palette_ = palette
 
         self.label = QLabel(text)
         self.label.setWordWrap(True)
-        self.label.setStyleSheet(f"color: {palette.text}; font-size: {TYPE['small']}px;")
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 7, 7, 7)
         layout.setSpacing(SPACE["sm"])
 
+        self.done_btn: QPushButton | None = None
         if kind == "task":
             self.done_btn = QPushButton()
             self.done_btn.setObjectName("iconBtn")
-            self.done_btn.setIcon(icons.icon("check", palette.success, 15))
             self.done_btn.setFixedSize(26, 26)
             self.done_btn.setToolTip("Mark done")
             self.done_btn.setAccessibleName(f"Mark task {item_id} done")
@@ -464,7 +722,6 @@ class ListRow(QWidget):
 
         self.del_btn = QPushButton()
         self.del_btn.setObjectName("iconBtn")
-        self.del_btn.setIcon(icons.icon("trash", palette.text_faint, 15))
         self.del_btn.setFixedSize(26, 26)
         self.del_btn.setToolTip("Delete")
         self.del_btn.setAccessibleName(f"Delete {kind} {item_id}")
@@ -472,14 +729,69 @@ class ListRow(QWidget):
         self.del_btn.clicked.connect(lambda: self.removed.emit(self.item_id))
         layout.addWidget(self.del_btn, 0, Qt.AlignmentFlag.AlignTop)
 
-    def paintEvent(self, event):
+        self.apply_palette(palette)
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        self.label.setStyleSheet(f"color: {p.text}; font-size: {TYPE['small']}px;")
+        if self.done_btn is not None:
+            self.done_btn.setIcon(icons.icon("check", p.success, 15))
+        self.del_btn.setIcon(icons.icon("trash", p.text_faint, 15))
+        self.update()
+
+    def _colours(self):
+        # Tasks and memories sit on the surface colour, not the sidebar fill.
         p = self.palette_
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
-        painter.fillPath(path, QColor(p.surface))
-        painter.setPen(QColor(p.border))
-        painter.drawPath(path)
-        painter.end()
+        if self._hover:
+            return p.surface, p.primary_soft
+        return p.surface, p.border
+
+
+class ExampleCard(HoverCard):
+    """A clickable suggestion on the empty-conversation screen.
+
+    Built from the same HoverCard as the sidebar rows so the hover treatment
+    is identical everywhere, rather than a button that happens to look similar.
+    """
+
+    chosen = pyqtSignal(str)
+
+    def __init__(self, label: str, prompt: str, palette: Palette, parent=None):
+        super().__init__(palette, parent)
+        self.prompt = prompt
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAccessibleName(label)
+        self.setToolTip(prompt)
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(15, 12, 15, 13)
+        column.setSpacing(3)
+        self.label = QLabel(label)
+        self.prompt_label = QLabel(prompt)
+        self.prompt_label.setWordWrap(True)
+        column.addWidget(self.label)
+        column.addWidget(self.prompt_label)
+
+        self.apply_palette(palette)
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        self.label.setStyleSheet(
+            f"color:{p.primary}; font-size:{TYPE['tiny']}px; font-weight:700;"
+            "letter-spacing:0.7px;"
+        )
+        self.prompt_label.setStyleSheet(
+            f"color:{p.text}; font-size:{TYPE['small']}px;"
+        )
+        self.update()
+
+    def _colours(self):
+        p = self.palette_
+        if self._hover:
+            return p.surface_alt, p.primary
+        return p.surface, p.border_strong
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.chosen.emit(self.prompt)
+        super().mousePressEvent(event)
