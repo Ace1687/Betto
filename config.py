@@ -18,6 +18,10 @@ class Config:
     # can take minutes. Streaming makes this a per-chunk limit, not a total.
     timeout: int = 600
     theme: str = "light"  # "light" | "dark"
+    # None follows the operating system's own animation setting (on Windows,
+    # Accessibility > Visual effects > Animation effects). True or False
+    # overrides it.
+    reduced_motion: bool | None = None
 
     # ── runtime tuning for this machine ──────────────────────────────────
     # Core Ultra 5 125H, Arc iGPU, 15.5 GB shared RAM (no dedicated VRAM).
