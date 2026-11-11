@@ -11,6 +11,7 @@ Design notes:
 """
 
 import sys
+import threading
 
 from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut, QTextOption
@@ -35,6 +36,39 @@ from ui.theme import PALETTES, SPACE, stylesheet
 from ui.widgets import ChatBubble, ChatRow, ListRow, MessageRow, TypingIndicator
 
 AUTO_LABEL = "Auto"
+
+
+# Threads are deliberately unparented and held here instead.
+#
+# A QThread parented to the window is destroyed when the window is, and
+# destroying a QThread that is still running aborts the process - which is
+# what closing Betto mid-reply did. Holding the reference here means
+# nothing destroys a live thread: it finishes, drops out of the set, and
+# Qt collects it.
+_LIVE_THREADS: set = set()
+
+
+def keep_alive(thread) -> None:
+    _LIVE_THREADS.add(thread)
+    thread.finished.connect(lambda: _LIVE_THREADS.discard(thread))
+
+
+def discard(widget) -> None:
+    """Remove a widget for good.
+
+    setParent(None) does not destroy a widget - it promotes it to a
+    top-level window. A visible row removed that way came back as a small
+    frameless window floating over the desktop.
+
+    So: hide it, and let Qt delete it when the current event finishes
+    unwinding. Deliberately *no* setParent(None) in between - that would make
+    it a top-level window for the moments before the deferred delete runs, and
+    layouts ignore hidden children anyway, so the gap closes immediately.
+    """
+    if widget is None:
+        return
+    widget.hide()
+    widget.deleteLater()
 
 WELCOME = (
     "Betto is ready. Ask anything, or try “add task finish accounting revision”, "
@@ -79,10 +113,17 @@ class ChatWorker(QObject):
         super().__init__()
         self.engine = engine
         self.text = text
-        self._cancelled = False
+        # An Event rather than a bool: it reaches all the way down into
+        # the HTTP read, so Stop and window-close take effect at once
+        # instead of waiting for the next token (or the 600s timeout).
+        self._cancel = threading.Event()
 
     def cancel(self) -> None:
-        self._cancelled = True
+        self._cancel.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
 
     def run(self) -> None:
         try:
@@ -94,10 +135,12 @@ class ChatWorker(QObject):
                 self.finished.emit()
                 return
 
-            stream = self.engine.stream_reply(plan.intent, self.text, plan.model)
+            stream = self.engine.stream_reply(
+                plan.intent, self.text, plan.model, self._cancel
+            )
             try:
                 for tok in stream:
-                    if self._cancelled:
+                    if self._cancel.is_set():
                         break
                     self.token.emit(tok)
             finally:
@@ -124,13 +167,14 @@ class BettoWindow(QWidget):
         self.current_plan = None
         self.last_prompt = ""
         self._buffer = ""
+        self._closing = False
 
         # Streamed tokens are painted on a timer rather than per token.
         self._paint_timer = QTimer(self)
         self._paint_timer.setSingleShot(True)
         self._paint_timer.timeout.connect(self._flush_tokens)
 
-        self.chats.delete_empty()
+        self.chats.delete_empty(keep=None)
         self.conversation_id = self.chats.create()
 
         self.setObjectName("root")
@@ -411,7 +455,8 @@ class BettoWindow(QWidget):
         """Probe Ollama on a worker thread; the UI stays live meanwhile."""
         self._requested_model = config.model
         self.set_status("Connecting", "thinking")
-        self._probe_thread = QThread(self)
+        self._probe_thread = QThread()
+        keep_alive(self._probe_thread)
         self._probe = BackendProbe()
         self._probe.moveToThread(self._probe_thread)
         self._probe_thread.started.connect(self._probe.run)
@@ -419,8 +464,21 @@ class BettoWindow(QWidget):
         self._probe_thread.start()
 
     def on_backend_checked(self, available: bool, models: list, resolved: str) -> None:
+        # Delete the worker as well as the thread. Leaving it attached to a
+        # deleted QThread is a QObject with no event loop behind it.
+        self._probe_thread.finished.connect(self._probe.deleteLater)
         self._probe_thread.finished.connect(self._probe_thread.deleteLater)
         self._probe_thread.quit()  # no wait(): that would block the UI thread
+        # Drop our references now. The signal connections keep the objects
+        # alive long enough to delete themselves, and leaving the
+        # attributes pointing at a C++ object that is about to be freed is
+        # what crashed the app on close: closeEvent called isRunning() on
+        # the dangling wrapper, that raised RuntimeError, and an unhandled
+        # exception inside a Qt virtual method makes PyQt abort the
+        # process. Everything after it - including the empty-chat cleanup -
+        # never ran.
+        self._probe = None
+        self._probe_thread = None
 
         self.model_box.blockSignals(True)
         self.model_box.clear()
@@ -496,7 +554,9 @@ class BettoWindow(QWidget):
         for i in reversed(range(self.transcript_layout.count())):
             w = self.transcript_layout.itemAt(i).widget()
             if isinstance(w, MessageRow):
-                w.setParent(None)
+                discard(w)
+        # The bubble being streamed into was one of those rows.
+        self.active_bubble = None
 
     def clear_chat(self) -> None:
         """Start a fresh conversation, keeping the old one in history."""
@@ -508,8 +568,9 @@ class BettoWindow(QWidget):
         self.chats.add_message(self.conversation_id, role, content, model)
         # Name the chat after its opening line, the way every chat app does.
         if role == "user":
-            msgs = self.chats.messages(self.conversation_id)
-            if len([m for m in msgs if m["role"] == "user"]) == 1:
+            # A COUNT, not the whole conversation. This ran on every send,
+            # on the UI thread, to learn one number.
+            if self.chats.count_user_messages(self.conversation_id) == 1:
                 title = content.strip().split("\n")[0][:60]
                 self.chats.rename(self.conversation_id, title or "New chat")
                 self.refresh_chats()
@@ -517,7 +578,7 @@ class BettoWindow(QWidget):
     def new_chat(self) -> None:
         if self.thread is not None:
             return
-        self.chats.delete_empty()
+        self.chats.delete_empty(keep=self.conversation_id)
         self.conversation_id = self.chats.create()
         self.engine.clear_history()
         self.clear_transcript()
@@ -530,17 +591,16 @@ class BettoWindow(QWidget):
             return
         self.conversation_id = conversation_id
         self.clear_transcript()
-        self.engine.clear_history()
 
         rows = self.chats.messages(conversation_id)
         for m in rows:
             bubble = self.add_message(m["content"], m["role"])
             if m["role"] == "assistant" and m.get("model"):
                 bubble.row.set_source(m["model"], local=True)
-            # Rebuild the model's own view of the conversation too, so it has
-            # the context of what it's already said.
-            if m["role"] in ("user", "assistant"):
-                self.engine.history.append({"role": m["role"], "content": m["content"]})
+        # Rebuild the model's own view of the conversation too. The engine
+        # trims to the context window per turn, so handing it the whole
+        # conversation is safe - appending it here was not.
+        self.engine.load_history(rows)
 
         users = [m for m in rows if m["role"] == "user"]
         self.last_prompt = users[-1]["content"] if users else ""
@@ -548,6 +608,13 @@ class BettoWindow(QWidget):
         QTimer.singleShot(30, self.scroll_to_bottom)
 
     def delete_chat(self, conversation_id: int) -> None:
+        # Deleting the open conversation while a reply streams used to
+        # leave conversation_id pointing at a row that no longer existed:
+        # new_chat() bailed out because a turn was running, and the reply
+        # was then written against a dangling id and vanished.
+        if self.thread is not None and conversation_id == self.conversation_id:
+            self.set_status("Finish first", "offline")
+            return
         self.chats.delete(conversation_id)
         if conversation_id == self.conversation_id:
             self.new_chat()
@@ -563,7 +630,7 @@ class BettoWindow(QWidget):
         for i in reversed(range(self.transcript_layout.count())):
             w = self.transcript_layout.itemAt(i).widget()
             if isinstance(w, MessageRow) and w.bubble.role == "assistant":
-                w.setParent(None)
+                discard(w)
                 break
         if self.engine.history and self.engine.history[-1]["role"] == "assistant":
             self.engine.history.pop()
@@ -623,7 +690,8 @@ class BettoWindow(QWidget):
         self._buffer = ""
         self.active_bubble = None
 
-        self.thread = QThread(self)
+        self.thread = QThread()
+        keep_alive(self.thread)
         self.worker = ChatWorker(self.engine, text)
         self.worker.moveToThread(self.thread)
         self.thread.started.connect(self.worker.run)
@@ -640,11 +708,15 @@ class BettoWindow(QWidget):
             self.set_status(f"Loading {model}", "thinking")
 
     def on_planned(self, plan) -> None:
+        if getattr(self, "_closing", False):
+            return
         self.current_plan = plan
         if plan.streams:
             self.set_status("Thinking", "thinking")
 
     def on_instant(self, reply: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         self.typing.stop()
         self.typing_row.hide()
         if reply:
@@ -657,6 +729,8 @@ class BettoWindow(QWidget):
         self.refresh_sidebar()
 
     def on_token(self, token: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         if self.active_bubble is None:
             if hasattr(self, "_warmup"):
                 self._warmup.stop()
@@ -687,6 +761,8 @@ class BettoWindow(QWidget):
             self.scroll_to_bottom()
 
     def on_reply_failed(self, message: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         self._paint_timer.stop()
         self._flush_tokens()
         self.typing.stop()
@@ -696,6 +772,8 @@ class BettoWindow(QWidget):
         self.set_status("Ready", "idle")
 
     def on_reply_done(self) -> None:
+        if getattr(self, "_closing", False):
+            return
         self._paint_timer.stop()
         self._flush_tokens()
         self.typing.stop()
@@ -747,9 +825,7 @@ class BettoWindow(QWidget):
 
     def refresh_chats(self) -> None:
         while self.chat_list.count():
-            w = self.chat_list.takeAt(0).widget()
-            if w:
-                w.setParent(None)
+            discard(self.chat_list.takeAt(0).widget())
 
         rows = [c for c in self.chats.list(12) if c["n"] or c["id"] == self.conversation_id]
         if not rows:
@@ -771,9 +847,7 @@ class BettoWindow(QWidget):
 
     def _fill(self, layout: QVBoxLayout, items: list[dict], kind: str) -> None:
         while layout.count():
-            w = layout.takeAt(0).widget()
-            if w:
-                w.setParent(None)
+            discard(layout.takeAt(0).widget())
 
         if not items:
             empty = QLabel(
@@ -807,16 +881,40 @@ class BettoWindow(QWidget):
         self.refresh_sidebar()
 
     def closeEvent(self, event):
-        # On the way out it's fine to wait briefly — the window is going away,
-        # so a short block costs nothing and lets threads exit cleanly.
-        if self.worker is not None:
-            self.worker.cancel()
+        self._closing = True
         self._paint_timer.stop()
+        if hasattr(self, "_warmup"):
+            self._warmup.stop()
+
+        if self.worker is not None:
+            # Cut the signals before cancelling. Otherwise a token or a
+            # finished already in the queue is delivered to a window that
+            # is half torn down, and the slot touches widgets Qt has
+            # started destroying.
+            for signal in (self.worker.planned, self.worker.instant,
+                           self.worker.token, self.worker.finished,
+                           self.worker.failed):
+                try:
+                    signal.disconnect()
+                except TypeError:
+                    pass  # nothing connected
+            self.worker.cancel()  # closes the HTTP read, so the thread unblocks
+
         for thread in (getattr(self, "thread", None), getattr(self, "_probe_thread", None)):
-            if thread is not None and thread.isRunning():
-                thread.quit()
-                thread.wait(1500)
-        self.chats.delete_empty()
+            if thread is None:
+                continue
+            try:
+                if not thread.isRunning():
+                    continue
+            except RuntimeError:
+                continue  # already destroyed; nothing to wait for
+            thread.quit()
+            # No terminate() here, whatever the temptation: killing a
+            # thread mid-Python aborts the interpreter. If it somehow
+            # outlives the wait, keep_alive still holds it, so nothing
+            # destroys it underneath Qt.
+            thread.wait(3000)
+        self.chats.delete_empty(keep=None)
         super().closeEvent(event)
 
 

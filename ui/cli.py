@@ -36,10 +36,26 @@ def get_input(prompt: str = "You: ") -> str:
 
 
 def stream_response(chunks: Iterator[str]) -> str:
+    """Print tokens as they arrive. Ctrl+C stops the reply, not the program.
+
+    Closing the generator matters: it runs the engine's own cleanup, which is
+    what keeps the conversation history consistent after an interrupted turn.
+    """
     print(f"{CYAN}Betto:{RESET} ", end="", flush=True)
     full = ""
-    for chunk in chunks:
-        print(chunk, end="", flush=True)
-        full += chunk
+    try:
+        for chunk in chunks:
+            print(chunk, end="", flush=True)
+            full += chunk
+    except KeyboardInterrupt:
+        print()
+        print(f"{DIM}(stopped){RESET}")
+        chunks.close()
+        return full
+    except Exception as exc:
+        print()
+        print(f"{RED}Reply failed:{RESET} {exc}")
+        chunks.close()
+        return full
     print()
     return full

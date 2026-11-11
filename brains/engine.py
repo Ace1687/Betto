@@ -5,6 +5,7 @@ Nothing here touches the terminal or Qt — it returns text or yields tokens.
 """
 
 import re
+import threading
 from dataclasses import dataclass
 from typing import Iterator
 
@@ -58,7 +59,7 @@ class Engine:
         )
 
     def route(self, text: str) -> str:
-        """Intent only — kept for the CLI and older callers."""
+        """Intent only — kept for callers that don't need the task kind."""
         return router.route(text)
 
     def is_streaming_intent(self, intent: str) -> bool:
@@ -67,42 +68,66 @@ class Engine:
 
     # ── instant intents ──────────────────────────────────────────────────
 
-    def handle_task(self, text: str) -> str:
-        lower = text.lower()
+    # Matched in a fixed order, and on sentence *shape* rather than on a
+    # keyword appearing anywhere. Two things went wrong with a loose match:
+    #   "show my new tasks"                -> created a task of that name
+    #   "add task finish L13 revision"     -> completed task 13
+    # So create has to be a leading verb, and complete/delete need an id.
+    _CREATE = re.compile(
+        r"^\s*(please\s+)?(add|create|new)\b[^.?!]*?\btask\b"
+        r"|^\s*(please\s+)?add\b.{0,40}\bto my to-?do\b",
+        re.I,
+    )
+    _LIST = re.compile(
+        r"\b(list|show)\b[^.?!]*\btasks?\b"
+        r"|\bmy tasks?\b"
+        r"|\bwhat'?s?( is)?\b[^.?!]*\bon my (list|plate|to-?do)\b",
+        re.I,
+    )
+    _DONE = re.compile(r"\b(done|complete[d]?|finish(ed)?)\b", re.I)
+    _DROP = re.compile(r"\b(delete|remove|drop)\b", re.I)
 
-        if any(k in lower for k in ("add", "create", "new")):
-            # Strip from the original, not the lowercased copy, or "L13"
-            # comes back as "l13".
+    def handle_task(self, text: str) -> str:
+        if self._CREATE.search(text):
+            # Strip from the original, not a lowercased copy, or "L13" comes
+            # back as "l13".
             title = re.sub(
-                r"\b(add|create|new)\b.*?\btask\b", "", text, flags=re.I
+                r"^\s*(please\s+)?(add|create|new)\b.*?\btask\b[:\s]*",
+                "", text, flags=re.I,
             ).strip()
-            title = title or re.sub(r"\b(add|create|new)\b", "", text, flags=re.I).strip()
             if not title:
-                return "Specify the task title."
+                title = re.sub(
+                    r"^\s*(please\s+)?(add|create|new)\b", "", text, flags=re.I
+                ).strip()
+            if not title:
+                return "Specify the task title. Try: add task finish revision"
             t = self.tasks.add(title)
             return f"Added [{t['id']}] {t['title']}"
 
-        if any(k in lower for k in ("list", "show", "what")):
-            pending = self.tasks.list("pending")
-            if not pending:
-                return "No pending tasks."
-            return "Tasks:\n" + "\n".join(f"  [{t['id']}] {t['title']}" for t in pending)
+        if self._LIST.search(text):
+            return self._list_tasks()
 
-        if any(k in lower for k in ("done", "complete", "finish")):
-            ids = re.findall(r"\d+", text)
+        ids = re.findall(r"\d+", text)
+
+        if self._DONE.search(text):
             if not ids:
-                return "Which task ID?"
+                return "Which task ID? Try: done 3"
             self.tasks.complete(int(ids[0]))
             return f"Task {ids[0]} marked done."
 
-        if any(k in lower for k in ("delete", "remove")):
-            ids = re.findall(r"\d+", text)
+        if self._DROP.search(text):
             if not ids:
-                return "Which task ID?"
+                return "Which task ID? Try: delete 3"
             self.tasks.delete(int(ids[0]))
             return f"Task {ids[0]} deleted."
 
         return "Try: add task <title> | list tasks | done <id> | delete <id>"
+
+    def _list_tasks(self) -> str:
+        pending = self.tasks.list("pending")
+        if not pending:
+            return "No pending tasks."
+        return "Tasks:\n" + "\n".join(f"  [{t['id']}] {t['title']}" for t in pending)
 
     def handle_memory(self, text: str) -> str:
         """Save, recall or forget.
@@ -127,14 +152,15 @@ class Engine:
         if "forget" in lower:
             ids = re.findall(r"\d+", text)
             if not ids:
-                return "Which memory ID?"
+                return "Which memory ID? Try: forget 3"
             self.memory.delete(int(ids[0]))
             return f"Memory {ids[0]} deleted."
 
         # 3) save - last, so it only catches what isn't a read or a delete
-        if any(k in lower for k in ("remember", "save", "store")):
+        if any(k in lower for k in ("remember", "save", "store", "note that")):
             content = re.sub(
-                r"\b(remember|save this|store)\b", "", text, flags=re.I
+                r"^\s*(remember|save this|store this|make a note (that|of))\b[:,\s]*",
+                "", text, flags=re.I,
             ).strip()
             if not content:
                 return "What should I remember?"
@@ -150,16 +176,18 @@ class Engine:
         build" is not something to hand to a shell on a guess. Execution stays
         explicit via /run; this just shows what would run.
         """
+        if text.strip().startswith("/run "):
+            tool = get_tool("shell")
+            if tool is None:
+                return "Shell tool unavailable."
+            return tool.run(command=text.strip()[5:])
         command = re.sub(
             r"^.*?\b(run|execute)\b\s*(the\s+)?(command|shell)?\s*", "", text, flags=re.I
         ).strip()
-        if text.strip().startswith("/run "):
-            tool = get_tool("shell")
-            return tool.run(command=text.strip()[5:]) if tool else "Shell tool unavailable."
         if not command:
             return "Use /run <command> to execute something."
         return (
-            f"I don't run commands parsed from a sentence — too easy to get wrong.\n"
+            "I don't run commands parsed from a sentence — too easy to get wrong.\n"
             f"Send this instead:\n\n    /run {command}"
         )
 
@@ -173,23 +201,54 @@ class Engine:
         # Unknown intent — answer it as conversation rather than saying nothing.
         return ""
 
-    # ── streaming intents ────────────────────────────────────────────────
+    # ── context ──────────────────────────────────────────────────────────
 
-    def stream_search(self, text: str, model: str | None = None) -> Iterator[str]:
-        query = (
-            re.sub(r"\b(search|look up|find online|search for)\b", "", text, flags=re.I).strip()
-            or text
-        )
-        results = search(query)
-        summary = format_results(results)
-        msgs = [
-            {
-                "role": "system",
-                "content": "Summarize these search results in 2-3 concise sentences.",
-            },
-            {"role": "user", "content": f"Query: {query}\n\n{summary}"},
-        ]
-        yield from llm.stream_chat(msgs, model=model, think=config.think)
+    # Characters per token, roughly, for English and code. Deliberately
+    # pessimistic: under-filling the window costs a little context, over-filling
+    # it costs the system prompt.
+    CHARS_PER_TOKEN = 4
+    # Headroom for the reply itself plus the chat template's own tokens.
+    RESERVE_TOKENS = 512
+
+    def _budget_chars(self) -> int:
+        return max(1024, (config.num_ctx - self.RESERVE_TOKENS) * self.CHARS_PER_TOKEN)
+
+    def _context(self, system: str) -> list[dict]:
+        """System message plus as much recent history as the window can hold.
+
+        The old rule kept the last `max_context * 2` *messages* regardless of
+        size. Sixteen turns of code review is comfortably 8000 tokens against a
+        4096-token window, and llama.cpp discards from the front — which is the
+        system prompt and the memories just injected into it. So the trim is by
+        size, newest first, and the system message is never a candidate.
+
+        Turns are taken in whole user/assistant pairs: half a pair is a reply
+        with no question, which is worse context than none.
+        """
+        budget = self._budget_chars() - len(system)
+        turns = self.history[1:]
+
+        kept: list[dict] = []
+        i = len(turns)
+        while i > 0:
+            # Walk back in pairs where the shape allows it.
+            start = i - 2 if i >= 2 and turns[i - 2]["role"] == "user" else i - 1
+            block = turns[start:i]
+            cost = sum(len(m["content"]) for m in block)
+            if kept and cost > budget:
+                break
+            kept[:0] = block
+            budget -= cost
+            i = start
+            if budget <= 0:
+                break
+
+        # The newest user turn has to go in even if it alone blows the budget;
+        # truncating it is the model's problem, dropping it is ours.
+        if not kept and turns:
+            kept = turns[-1:]
+
+        return [{"role": "system", "content": system}] + kept
 
     def _system_with_memory(self, text: str) -> str:
         """The system prompt plus any stored facts relevant to this message.
@@ -211,35 +270,94 @@ class Engine:
             + notes
         )
 
-    def stream_chat(self, text: str, model: str | None = None) -> Iterator[str]:
-        self.history.append({"role": "user", "content": text})
-        system = {"role": "system", "content": self._system_with_memory(text)}
-        trimmed = [system] + self.history[1:][-config.max_context * 2:]
+    # ── streaming intents ────────────────────────────────────────────────
 
+    def _record(self, collected: list[str]) -> None:
+        """Close out a turn: keep what arrived, or drop the unanswered question.
+
+        Stop, or an error, closes the generator early. Without this, history
+        ended on two user turns in a row and the next reply answered the wrong
+        message.
+        """
+        if collected:
+            self.history.append({"role": "assistant", "content": "".join(collected)})
+        else:
+            self.history.pop()
+
+    def stream_search(
+        self, text: str, model: str | None = None, cancel: threading.Event | None = None
+    ) -> Iterator[str]:
+        """Summarise web results, and record the exchange like any other turn.
+
+        This used to yield without touching history at all, so the transcript
+        showed a question and answer the model had no record of — the next
+        "what did you just say" was answered blind.
+        """
+        query = (
+            re.sub(r"\b(search|look up|find online|search for)\b", "", text, flags=re.I).strip()
+            or text
+        )
+        self.history.append({"role": "user", "content": text})
         collected: list[str] = []
         try:
-            for token in llm.stream_chat(trimmed, model=model, think=config.think):
+            results = search(query)
+            summary = format_results(results)
+            msgs = [
+                {
+                    "role": "system",
+                    "content": "Summarize these search results in 2-3 concise sentences.",
+                },
+                {"role": "user", "content": f"Query: {query}\n\n{summary}"},
+            ]
+            for token in llm.stream_chat(
+                msgs, model=model, think=config.think, cancel=cancel
+            ):
                 collected.append(token)
                 yield token
         finally:
-            # Stop, or an error, closes this generator early. Without the
-            # finally, history ended on two user turns in a row and the next
-            # reply answered the wrong message.
-            if collected:
-                self.history.append(
-                    {"role": "assistant", "content": "".join(collected)}
-                )
-            else:
-                self.history.pop()  # nothing came back - drop the dangling user turn
+            self._record(collected)
 
-    def stream_reply(self, intent: str, text: str, model: str | None = None) -> Iterator[str]:
+    def stream_chat(
+        self, text: str, model: str | None = None, cancel: threading.Event | None = None
+    ) -> Iterator[str]:
+        self.history.append({"role": "user", "content": text})
+        messages = self._context(self._system_with_memory(text))
+
+        collected: list[str] = []
+        try:
+            for token in llm.stream_chat(
+                messages, model=model, think=config.think, cancel=cancel
+            ):
+                collected.append(token)
+                yield token
+        finally:
+            self._record(collected)
+
+    def stream_reply(
+        self,
+        intent: str,
+        text: str,
+        model: str | None = None,
+        cancel: threading.Event | None = None,
+    ) -> Iterator[str]:
         if intent == "search":
-            yield from self.stream_search(text, model)
+            yield from self.stream_search(text, model, cancel)
         else:
-            yield from self.stream_chat(text, model)
+            yield from self.stream_chat(text, model, cancel)
 
     # ── housekeeping ─────────────────────────────────────────────────────
 
     def clear_history(self) -> None:
         self.history.clear()
         self.history.append({"role": "system", "content": config.system_prompt})
+
+    def load_history(self, messages: list[dict]) -> None:
+        """Replace history with a saved conversation.
+
+        Trimming happens per turn in `_context`, so this can take the whole
+        conversation without risking the window.
+        """
+        self.clear_history()
+        for m in messages:
+            if m.get("role") in ("user", "assistant") and m.get("content"):
+                self.history.append({"role": m["role"], "content": m["content"]})

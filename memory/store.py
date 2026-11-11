@@ -1,9 +1,17 @@
+"""Things Abdulaziz asked Betto to remember.
+
+Rows here are fed into the system prompt every turn (see
+`Engine._system_with_memory`), so search precision matters more than it looks:
+a bad match doesn't just print noise, it tells the model something irrelevant
+is important.
+"""
+
 import json
 import re
-import sqlite3
 from datetime import datetime
 
 from config import config
+from db import Db
 
 # Matching on any word longer than two characters meant "the", "what" and
 # "about" scored against nearly every row, so a question like "what do you
@@ -36,53 +44,46 @@ def keywords(query: str) -> list[str]:
 
 class MemoryStore:
     def __init__(self):
-        config.data_dir.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(
-            config.data_dir / "memory.db", check_same_thread=False
-        )
-        self._init()
-
-    def _init(self):
-        self.conn.execute("""
+        self.db = Db(config.data_dir / "memory.db")
+        self.db.script(
+            """
             CREATE TABLE IF NOT EXISTS memories (
                 id       INTEGER PRIMARY KEY,
                 content  TEXT NOT NULL,
                 tags     TEXT DEFAULT '[]',
                 created  TEXT NOT NULL
-            )
-        """)
-        self.conn.commit()
+            );
+            """
+        )
 
     def save(self, content: str, tags: list[str] | None = None) -> int:
-        cur = self.conn.execute(
+        return self.db.write(
             "INSERT INTO memories (content, tags, created) VALUES (?, ?, ?)",
-            (content, json.dumps(tags or []), datetime.now().isoformat()),
+            (content.strip(), json.dumps(tags or []), datetime.now().isoformat()),
         )
-        self.conn.commit()
-        return cur.lastrowid
 
     def search(self, query: str, limit: int = 5) -> list[dict]:
         words = keywords(query)
         if not words:
             return []
-        rows = self.conn.execute(
+        rows = self.db.query(
             "SELECT id, content, created FROM memories ORDER BY created DESC LIMIT 200"
-        ).fetchall()
+        )
         scored = []
         for row in rows:
-            score = sum(1 for w in words if w in row[1].lower())
+            lowered = row["content"].lower()
+            score = sum(1 for w in words if w in lowered)
             if score:
-                scored.append({"id": row[0], "content": row[1], "score": score})
+                scored.append({"id": row["id"], "content": row["content"], "score": score})
         scored.sort(key=lambda x: x["score"], reverse=True)
         return scored[:limit]
 
     def recent(self, limit: int = 10) -> list[dict]:
-        rows = self.conn.execute(
+        rows = self.db.query(
             "SELECT id, content, created FROM memories ORDER BY created DESC LIMIT ?",
             (limit,),
-        ).fetchall()
-        return [{"id": r[0], "content": r[1], "created": r[2]} for r in rows]
+        )
+        return [dict(r) for r in rows]
 
-    def delete(self, memory_id: int):
-        self.conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
-        self.conn.commit()
+    def delete(self, memory_id: int) -> None:
+        self.db.write("DELETE FROM memories WHERE id = ?", (memory_id,))

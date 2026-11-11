@@ -14,6 +14,18 @@ from html import escape
 from ui.theme import FONT_MONO, TYPE
 
 
+# A fence's first line is a language tag only if it looks like one. The old
+# test was "a single word with no spaces", which happily ate a line of real
+# code: a block opening with ```main() lost main() altogether.
+_LANG_TAG = re.compile(r"^[A-Za-z][A-Za-z0-9+#.-]{0,14}$")
+
+
+def _strip_language_tag(lines: list[str]) -> list[str]:
+    if lines and _LANG_TAG.match(lines[0].strip()):
+        return lines[1:]
+    return lines
+
+
 def _inline(text: str, code_bg: str, link: str) -> str:
     """Inline spans. Input must already be HTML-escaped."""
     # `code` first so its contents aren't treated as emphasis
@@ -52,9 +64,7 @@ def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> 
     for i, chunk in enumerate(raw.split("```")):
         if i % 2 == 1:
             close_list()
-            lines = chunk.split("\n")
-            if lines and lines[0].strip() and " " not in lines[0].strip():
-                lines = lines[1:]  # language tag
+            lines = _strip_language_tag(chunk.split("\n"))
             body = escape("\n".join(lines).strip("\n"))
             out.append(
                 f'<div style="background:{code_bg}; border:1px solid {border}; '
@@ -119,8 +129,8 @@ def measure_lines(raw: str) -> list[tuple[str, bool]]:
     for i, chunk in enumerate(raw.split("```")):
         is_code = i % 2 == 1
         parts = chunk.split("\n")
-        if is_code and parts and parts[0].strip() and " " not in parts[0].strip():
-            parts = parts[1:]
+        if is_code:
+            parts = _strip_language_tag(parts)
         for line in parts:
             if is_code:
                 lines.append((line, True))

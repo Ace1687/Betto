@@ -10,6 +10,13 @@ Two layers, cheapest first:
 The model can always fail — bad JSON, unknown label, Ollama down. Every one of
 those paths falls back to the regex result rather than erroring, so routing
 degrades to the old behaviour instead of breaking the app.
+
+A note on precision. `task`, `memory` and `tool` are returned *directly* from
+the regex, so a false positive there is something the user sees every time: the
+patterns have to be commands, not topics. `search` is not returned directly —
+it only survives as a fallback when the classifier is unreachable — but it is
+held to the same standard, because the fallback path is exactly when things are
+already going badly.
 """
 
 import json
@@ -20,29 +27,56 @@ from config import config
 
 # ── layer 1: regex fast path ─────────────────────────────────────────────────
 
-# Keyword patterns per intent — order matters: first match wins
+# Keyword patterns per intent — order matters: first match wins.
+#
+# Each of these has to read as an instruction about Betto's own to-do list,
+# memory or shell. Earlier versions matched on topic, which meant:
+#   "add a TODO comment to this function"      -> created a to-do item
+#   "do you remember what we discussed"        -> stored a garbled memory
+#   "forget it, let's move on"                 -> "Which memory ID?"
+#   "what is a servo motor?"                   -> a web search
 _RULES: list[tuple[str, list[str]]] = [
     ("task", [
-        r"\badd task\b", r"\bnew task\b", r"\bcreate task\b",
-        r"\blist tasks?\b", r"\bshow tasks?\b", r"\bmy tasks?\b",
+        r"\badd (a |an |the )?(new )?task\b",
+        r"\bnew task\b", r"\bcreate (a |an )?task\b",
+        r"\blist (my |all )?tasks?\b", r"\bshow (me )?(my |all )?tasks?\b",
+        r"\bmy tasks?\b", r"\bwhat'?s? (is )?on my (list|plate)\b",
         r"\bcomplete task\b", r"\bdone with task\b", r"\bfinish task\b",
+        r"\b(mark )?task #?\d+ (as )?(done|complete)\b",
+        r"^done #?\d+\b", r"^complete #?\d+\b",
         r"\bdelete task\b", r"\bremove task\b",
-        r"\btodo\b",
+        # The to-do list itself, not the word "todo" wherever it appears.
+        r"\b(my|the) to-?do list\b", r"\badd .{1,60} to my to-?do\b",
     ]),
     ("memory", [
-        r"\bremember\b", r"\brecall\b", r"\bforget\b",
-        r"\bsave this\b", r"\bstore this\b", r"\bwhat do you (know|remember)\b",
+        # recall
+        r"\brecall\b", r"\bwhat do you (know|remember)\b",
+        r"\bwhat have you (saved|stored|remembered)\b",
+        # save — imperative only
+        r"^remember\b", r"\bremember (that|my|mine|i|we|to|this)\b",
+        r"\bsave this\b", r"\bstore this\b", r"\bmake a note (that|of)\b",
+        # forget — needs an id, because that is all the handler can act on
+        r"\bforget (memory )?#?\d+\b",
     ]),
     ("search", [
-        r"\bsearch\b", r"\blook up\b", r"\bfind online\b",
-        r"\blatest news\b", r"\bcurrent\b.*\?",
-        r"\bwho is\b", r"\bwhat is\b.*\?",
-        r"\bhow (much|many|do)\b.*\?",
+        r"^search\b", r"\bsearch (for|online|the web|google)\b", r"\bweb search\b",
+        r"\blook (it |this |that )?up\b", r"\bfind online\b", r"\bgoogle\b",
+        r"\blatest news\b", r"\bnews (about|on|for)\b",
+        r"\b(latest|newest|current)\b.{0,40}\b(version|release|price|news|score)\b",
+        r"\bwhat'?s new in\b",
     ]),
     ("tool", [
-        r"^/run\b", r"\brun command\b", r"\bexecute\b.*\bshell\b",
+        r"^/run\b", r"^(please )?run (the |this )?command\b",
+        r"\bexecute (the |this )?(shell )?command\b",
     ]),
 ]
+
+# "do you remember ...?" is conversation about the conversation, not an
+# instruction to store something. Without this, the save branch stripped the
+# word "remember" out of the question and stored the remains.
+_NOT_A_MEMORY_COMMAND = re.compile(
+    r"\b(do|did|can|could|would|will) you (still |ever )?remember\b", re.I
+)
 
 INTENTS = ("task", "memory", "search", "tool", "chat")
 
@@ -67,6 +101,10 @@ def route(text: str) -> str:
 def _regex_intent(text: str) -> str | None:
     lower = text.lower()
     for intent, patterns in _RULES:
+        if intent == "memory" and _NOT_A_MEMORY_COMMAND.search(lower):
+            # Unless it's the recall question, which is a command.
+            if not re.search(r"\bwhat do you (know|remember)\b", lower):
+                continue
         for p in patterns:
             if re.search(p, lower):
                 return intent
@@ -115,6 +153,8 @@ Examples:
 "list three benefits of version control" -> {"intent":"answer","kind":"reason"}
 "list the steps to set up a virtualenv" -> {"intent":"answer","kind":"reason"}
 "add a dark mode toggle to my page" -> {"intent":"answer","kind":"code"}
+"add a TODO comment to this function" -> {"intent":"answer","kind":"code"}
+"my todo for this code is to refactor it" -> {"intent":"answer","kind":"code"}
 "remember my exam is on the 14th" -> {"intent":"memory","kind":"quick"}
 "can you make me a website?" -> {"intent":"answer","kind":"code"}
 "write a function to reverse a list" -> {"intent":"answer","kind":"code"}
@@ -129,7 +169,13 @@ Message: {message}
 JSON:"""
 
 # What the model is asked to emit, mapped to the app's internal intent names.
-_LABEL_MAP = {"todo": "task", "answer": "chat", "memory": "memory", "search": "search"}
+#
+# "memory" deliberately maps to chat. The 0.8B classifier labels all sorts of
+# ordinary questions "memory" — anything with a possessive in it — and
+# handle_memory can only answer those with its usage line. A real memory
+# command is a fixed phrase, so the regex above is the only thing allowed to
+# recognise one; the model gets no vote.
+_LABEL_MAP = {"todo": "task", "answer": "chat", "memory": "chat", "search": "search"}
 
 
 class Decision:
@@ -153,11 +199,13 @@ def _parse(raw: str) -> tuple[str, str] | None:
         data = json.loads(match.group(0))
     except json.JSONDecodeError:
         return None
+    if not isinstance(data, dict):
+        return None
     intent = str(data.get("intent", "")).strip().lower()
     kind = str(data.get("kind", "")).strip().lower()
-    intent = _LABEL_MAP.get(intent, intent)
-    if intent not in INTENTS:
+    if intent not in _LABEL_MAP:
         return None
+    intent = _LABEL_MAP[intent]
     if kind not in ("code", "reason", "quick", "general"):
         kind = "general"
     return intent, kind

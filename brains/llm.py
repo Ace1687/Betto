@@ -1,6 +1,16 @@
+"""Talking to Ollama.
+
+Everything goes through /api/chat with a role-tagged `messages` list, so the
+model's own chat template is applied. A flattened "User: ... Assistant: ..."
+prompt bypasses it, and the system prompt is the first thing small models stop
+honouring when it does.
+"""
+
 import json
+import re
+import threading
 import time
-from typing import Iterator
+from typing import Iterable, Iterator
 
 import requests
 
@@ -26,11 +36,7 @@ def _payload(
         opts.update(options)
     body = {
         "model": model or config.model,
-        # Role-tagged turns, not a flattened string. Ollama applies the
-        # model's own chat template to these, which is what small Qwen models
-        # are tuned for — a hand-rolled "User: ... Assistant: ..." transcript
-        # bypasses it and the system prompt is the first thing they stop
-        # honouring.
+        # Role-tagged turns, not a flattened string.
         "messages": messages,
         "stream": stream,
         "keep_alive": config.keep_alive if keep_alive is None else keep_alive,
@@ -53,7 +59,7 @@ def chat(
     timeout: int | None = None,
     think: bool | None = None,
 ) -> str:
-    """Return the full response text. Blocking."""
+    """Return the full reply text. Blocking."""
     if stream:
         return "".join(stream_chat(messages, model=model, think=think))
 
@@ -66,40 +72,66 @@ def chat(
     return r.json().get("message", {}).get("content", "")
 
 
+def _fragments(
+    lines: Iterable[bytes], cancel: threading.Event | None = None
+) -> Iterator[str]:
+    """Pull reply text out of Ollama's newline-delimited JSON stream.
+
+    Split out from `stream_chat` so the parsing can be tested without a
+    network call — the decoding and the skip-bad-lines behaviour are exactly
+    the parts that used to be wrong.
+
+    Each object carries a `message.content` fragment and the last sets `done`.
+    Reasoning arrives separately in `message.thinking` and is not yielded: it
+    isn't the answer, and showing it would be worse than hiding it.
+    """
+    for raw in lines:
+        if cancel is not None and cancel.is_set():
+            return
+        if not raw:
+            continue
+        try:
+            # Decode explicitly as UTF-8. requests guesses ISO-8859-1 for
+            # responses without a charset, which mangles em-dashes, curly
+            # quotes and any non-Latin text (Arabic, for one).
+            chunk = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        fragment = chunk.get("message", {}).get("content", "")
+        if fragment:
+            yield fragment
+        if chunk.get("done"):
+            return
+
+
 def stream_chat(
     messages: list[dict],
     model: str | None = None,
     think: bool | None = None,
+    cancel: threading.Event | None = None,
 ) -> Iterator[str]:
     """Yield reply tokens as Ollama produces them.
 
-    Ollama streams newline-delimited JSON objects; each carries a
-    `message.content` fragment and the last one sets `done`. Any reasoning the
-    model does arrives separately in `message.thinking`, which is deliberately
-    not yielded — it isn't the answer.
+    `cancel` lets a caller abort without waiting out the timeout: the response
+    is closed in the `finally`, which unblocks the socket read. Without it,
+    closing the window mid-reply left a thread blocked for up to `timeout`
+    seconds and Qt destroyed the QThread underneath it.
     """
-    with requests.post(
-        f"{config.ollama_url}/api/chat",
-        json=_payload(messages, True, model, think=think),
-        timeout=config.timeout,
-        stream=True,
-    ) as r:
-        r.raise_for_status()
-        # Decode explicitly as UTF-8. requests guesses ISO-8859-1 for responses
-        # without a charset, which mangles em-dashes, curly quotes and any
-        # non-Latin text (Arabic, for one) into replacement characters.
-        for raw in r.iter_lines():
-            if not raw:
-                continue
-            try:
-                chunk = json.loads(raw.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
-            fragment = chunk.get("message", {}).get("content", "")
-            if fragment:
-                yield fragment
-            if chunk.get("done"):
-                break
+    response = None
+    try:
+        response = requests.post(
+            f"{config.ollama_url}/api/chat",
+            json=_payload(messages, True, model, think=think),
+            timeout=config.timeout,
+            stream=True,
+        )
+        response.raise_for_status()
+        yield from _fragments(response.iter_lines(), cancel)
+    finally:
+        if response is not None:
+            response.close()
 
 
 _MODELS_CACHE: tuple[float, list[str]] | None = None
@@ -120,7 +152,7 @@ def list_models(refresh: bool = False) -> list[str]:
         r = requests.get(f"{config.ollama_url}/api/tags", timeout=5)
         r.raise_for_status()
         names = sorted(m["name"] for m in r.json().get("models", []))
-    except requests.RequestException:
+    except (requests.RequestException, KeyError, ValueError):
         return _MODELS_CACHE[1] if _MODELS_CACHE else []
     _MODELS_CACHE = (now, names)
     return names
@@ -151,14 +183,27 @@ def loaded_models() -> list[str]:
     return names
 
 
+_SIZE = re.compile(r"[:\-](\d+(?:\.\d+)?)b\b", re.I)
+
+
+def _params(name: str) -> float:
+    """Billions of parameters, read off the tag.
+
+    Unreadable tags sort *last*, not first: an unknown model is more likely to
+    be large than tiny, and this is used to pick a safe fallback.
+    """
+    match = _SIZE.search(name)
+    return float(match.group(1)) if match else 999.0
+
+
 def resolve_model() -> str | None:
     """Point config.model at a model that is actually installed.
 
     The configured name can drift from what Ollama holds (e.g. "llama3.2" when
     only "llama3.2:1b" is pulled), which otherwise fails on the first request.
     Prefers an exact match, then a tag variant of the same family, then the
-    smallest-sounding installed model. Returns the chosen name, or None if
-    Ollama is unreachable or has nothing pulled.
+    smallest installed model. Returns the chosen name, or None if Ollama is
+    unreachable or has nothing pulled.
     """
     installed = list_models()
     if not installed:
@@ -169,8 +214,16 @@ def resolve_model() -> str | None:
         return want
 
     family = want.split(":")[0]
-    variants = [m for m in installed if m.split(":")[0] == family]
-    config.model = variants[0] if variants else installed[0]
+    variants = sorted(
+        (m for m in installed if m.split(":")[0] == family), key=_params
+    )
+    if variants:
+        config.model = variants[0]
+    else:
+        # Last resort. This used to be `installed[0]` — alphabetical — which on
+        # this machine is gemma2:9b, the slowest model there is. A typo in the
+        # config silently picked the worst option and the app just felt broken.
+        config.model = min(installed, key=_params)
     return config.model
 
 
@@ -181,24 +234,3 @@ def is_available() -> bool:
         return True
     except requests.RequestException:
         return False
-
-
-def build_prompt(messages: list[dict]) -> str:
-    """Flatten chat history into a single /api/generate prompt.
-
-    Unused: everything goes through /api/chat now, which applies the model's
-    own chat template. Kept only for the raw-completion endpoint, should
-    anything ever need it.
-    """
-    parts = []
-    for m in messages:
-        role = m.get("role", "user")
-        content = m.get("content", "")
-        if role == "system":
-            parts.append(content)
-        elif role == "user":
-            parts.append(f"User: {content}")
-        else:
-            parts.append(f"Assistant: {content}")
-    parts.append("Assistant: ")
-    return "\n".join(parts)

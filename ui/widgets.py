@@ -140,7 +140,12 @@ class ChatBubble(QWidget):
         if self.role != "user" and self._has_markup():
             # Measure code lines in the monospace face they'll actually render
             # in, otherwise long code wraps and the indentation is ruined.
-            mono = QFontMetrics(QFont(FONT_MONO.split(",")[0].strip('"'), TYPE["small"]))
+            # setPixelSize, not QFont(family, size): the second argument is a
+            # *point* size, so 12 became ~16px and every code bubble was
+            # measured about a third wider than it renders.
+            mono_font = QFont(FONT_MONO.split(",")[0].strip('"'))
+            mono_font.setPixelSize(TYPE["small"])
+            mono = QFontMetrics(mono_font)
             natural = max(
                 (
                     (mono if is_code else fm).horizontalAdvance(line)
@@ -261,9 +266,17 @@ class MessageRow(QWidget):
 
     def _copy(self) -> None:
         QGuiApplication.clipboard().setText(self.bubble.text())
-        if self.copy_btn:
-            self.copy_btn.setText("Copied")
-            QTimer.singleShot(1400, lambda: self.copy_btn and self.copy_btn.setText("Copy"))
+        if self.copy_btn is None:
+            return
+        self.copy_btn.setText("Copied")
+        # Parent the timer to the button rather than using a bare singleShot.
+        # A free-floating timer outlives a deleted row and then calls setText
+        # on a destroyed C++ object, which raises RuntimeError — exactly what
+        # starting a new chat within 1.4s of pressing Copy would do.
+        revert = QTimer(self.copy_btn)
+        revert.setSingleShot(True)
+        revert.timeout.connect(lambda: self.copy_btn.setText("Copy"))
+        revert.start(1400)
 
     # Comfortable line length. Prose is easiest to read at roughly 45-75
     # characters; past that the eye loses its place returning to the next line.
