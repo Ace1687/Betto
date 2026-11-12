@@ -425,4 +425,28 @@ QLabel#timestamp {{
     color: {p.text_faint};
     font-size: {TYPE['tiny']}px;
 }}
+/* ── files Betto wrote ────────────────────────────────────────────── */
+QLabel#fileName {{
+    color: {p.text};
+    font-family: {FONT_MONO};
+    font-size: {TYPE['small']}px;
+    font-weight: 700;
+}}
+QLabel#fileMeta {{
+    color: {p.text_faint};
+    font-size: {TYPE['tiny']}px;
+}}
+QPushButton#fileAction {{
+    background: transparent;
+    color: {p.primary};
+    border: 1px solid {p.border_strong};
+    border-radius: 6px;
+    padding: 4px 11px;
+    font-size: {TYPE['tiny']}px;
+    font-weight: 700;
+}}
+QPushButton#fileAction:hover {{
+    border-color: {p.primary};
+    background: {p.surface_alt};
+}}
 """

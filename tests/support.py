@@ -15,6 +15,10 @@ from config import config  # noqa: E402
 
 config.data_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-tests-"))
 config.use_llm_router = False
+# Same reason as the smoke tests: nothing may reach the real Desktop or
+# the vault, even if a test forgets to set these itself.
+config.files_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-tests-out-"))
+config.notes_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-tests-notes-"))
 
 
 class FakeStream:

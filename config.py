@@ -23,6 +23,18 @@ class Config:
     # overrides it.
     reduced_motion: bool | None = None
 
+    # ── files Betto writes ───────────────────────────────────────────────
+    # None lets files.py work them out: the real Desktop (OneDrive
+    # redirection included) and the vault's Inbox. Markdown notes go to
+    # notes_dir, everything else to files_dir.
+    files_dir: Path | None = None
+    notes_dir: Path | None = None
+    # None picks VS Code if it is on PATH, else Notepad. Betto opens text
+    # in an editor rather than by double-click semantics, because on
+    # Windows the default action for .py and .js is to run them.
+    editor: str | None = None
+    write_files: bool = True
+
     # ── runtime tuning for this machine ──────────────────────────────────
     # Core Ultra 5 125H, Arc iGPU, 15.5 GB shared RAM (no dedicated VRAM).
     #
@@ -66,6 +78,8 @@ class Config:
         "whole files. Never refuse a normal programming or writing request, "
         "and never say you are unable to help with building something. If a "
         "request is unclear, ask one short question instead of declining.\n\n"
+        "When he asks for a file, a script or a note, you write the whole "
+        "thing - no placeholders, no '...', no 'rest of the code here'.\n\n"
         "Write plainly and get to the point. Skip preamble like 'Certainly!' "
         "and skip closing offers of further help. Being brief means cutting "
         "filler, not cutting substance: when the answer is code or an "

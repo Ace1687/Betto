@@ -40,6 +40,10 @@ def _mono_metrics() -> QFontMetrics:
 
 
 class CodeBlock(QWidget):
+    # Emitted with (code, language) when Save is pressed. The window does
+    # the writing; this widget knows nothing about the filesystem.
+    save_requested = pyqtSignal(str, str)
+
     """A fenced code block: language, a copy button, and selectable text.
 
     Rendered as a widget rather than baked into the bubble's HTML so the code
@@ -69,6 +73,16 @@ class CodeBlock(QWidget):
         self.lang_label.setObjectName("codeLang")
         header.addWidget(self.lang_label)
         header.addStretch(1)
+        self.save_btn = QPushButton("Save")
+        self.save_btn.setObjectName("codeCopy")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setToolTip("Write this block to a file")
+        self.save_btn.setAccessibleName("Save code block to a file")
+        self.save_btn.clicked.connect(
+            lambda: self.save_requested.emit(self._code, self._language)
+        )
+        header.addWidget(self.save_btn)
+
         self.copy_btn = QPushButton("Copy")
         self.copy_btn.setObjectName("codeCopy")
         self.copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -115,7 +129,7 @@ class CodeBlock(QWidget):
         )
         header = (
             self.lang_label.fontMetrics().horizontalAdvance(self.lang_label.text())
-            + 70
+            + 130  # language label, Save and Copy
         )
         return max(longest, header) + 24  # body margins
 
@@ -129,6 +143,9 @@ class CodeBlock(QWidget):
 
 
 class ChatBubble(QWidget):
+    # Re-emitted from whichever code block was saved.
+    save_requested = pyqtSignal(str, str)
+
     """One message. Paints its own rounded background so user bubbles can
     carry a gradient, which a plain stylesheet can't do per-instance.
 
@@ -237,6 +254,7 @@ class ChatBubble(QWidget):
         for kind, lang, content in segments:
             if kind == "code":
                 widget = CodeBlock(content, lang, self.palette_, self)
+                widget.save_requested.connect(self.save_requested)
             else:
                 widget = self._new_prose_label()
                 self._style_prose(widget)
@@ -795,3 +813,133 @@ class ExampleCard(HoverCard):
         if event.button() == Qt.MouseButton.LeftButton:
             self.chosen.emit(self.prompt)
         super().mousePressEvent(event)
+
+
+class FileCard(HoverCard):
+    """A file Betto just wrote, shown in the transcript.
+
+    The point of the feature is that a file exists now; saying so in prose
+    and leaving you to go find it would waste most of the value. Open goes
+    to an editor, never to the shell - see files.open_file.
+    """
+
+    open_requested = pyqtSignal(object)
+    reveal_requested = pyqtSignal(object)
+
+    def __init__(self, written, palette: Palette, parent=None):
+        super().__init__(palette, parent)
+        self.written = written
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 10, 10, 10)
+        row.setSpacing(SPACE["sm"])
+
+        self.glyph = QLabel()
+        self.glyph.setFixedSize(20, 20)
+        row.addWidget(self.glyph, 0, Qt.AlignmentFlag.AlignTop)
+
+        column = QVBoxLayout()
+        column.setSpacing(1)
+        self.name_label = QLabel(written.name)
+        self.name_label.setObjectName("fileName")
+        self.meta_label = QLabel(self._meta())
+        self.meta_label.setObjectName("fileMeta")
+        self.meta_label.setWordWrap(True)
+        column.addWidget(self.name_label)
+        column.addWidget(self.meta_label)
+        row.addLayout(column, 1)
+
+        self.open_btn = QPushButton("Open")
+        self.open_btn.setObjectName("fileAction")
+        self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.open_btn.setToolTip("Open in your editor")
+        self.open_btn.clicked.connect(lambda: self.open_requested.emit(self.written))
+        row.addWidget(self.open_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.folder_btn = QPushButton("Folder")
+        self.folder_btn.setObjectName("fileAction")
+        self.folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.folder_btn.setToolTip("Show it in Explorer")
+        self.folder_btn.clicked.connect(lambda: self.reveal_requested.emit(self.written))
+        row.addWidget(self.folder_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.setToolTip(str(written.path))
+        self.apply_palette(palette)
+
+    def _meta(self) -> str:
+        size = self.written.size
+        shown = f"{size:,} bytes" if size < 10_000 else f"{size / 1024:.0f} KB"
+        where = "vault Inbox" if self.written.is_note else "Betto files"
+        return f"{shown} \u00b7 {where}"
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        self.glyph.setPixmap(icons.icon("file", p.primary, 20).pixmap(20, 20))
+        self.update()
+
+    def refresh(self) -> None:
+        self.meta_label.setText(self._meta())
+
+    def fit_to(self, available: int) -> None:
+        """Match the message column rather than the whole window.
+
+        Left to itself the card stretched the full width of the
+        transcript, which made one small file look like a banner.
+        """
+        self.setMaximumWidth(max(320, int(available * 0.82)))
+
+    def _colours(self):
+        p = self.palette_
+        if self._hover:
+            return p.surface, p.primary
+        return p.surface, p.border_strong
+
+
+class FileRow(HoverCard):
+    """A recent file in the sidebar."""
+
+    open_requested = pyqtSignal(object)
+
+    def __init__(self, written, palette: Palette, parent=None):
+        super().__init__(palette, parent)
+        self.written = written
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._name = written.name
+
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 6, 7, 6)
+        row.setSpacing(SPACE["sm"])
+        self.glyph = QLabel()
+        self.glyph.setFixedSize(14, 14)
+        row.addWidget(self.glyph, 0)
+        self.label = QLabel(self._name)
+        self.label.setTextFormat(Qt.TextFormat.PlainText)
+        self.label.setToolTip(str(written.path))
+        row.addWidget(self.label, 1)
+
+        self.apply_palette(palette)
+
+    def apply_palette(self, p: Palette) -> None:
+        self.palette_ = p
+        self.glyph.setPixmap(icons.icon("file", p.text_faint, 14).pixmap(14, 14))
+        self.label.setStyleSheet(f"color:{p.text}; font-size:{TYPE['small']}px;")
+        self.update()
+
+    def _colours(self):
+        p = self.palette_
+        if self._hover:
+            return p.surface, p.primary_soft
+        return p.surface, p.border
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.open_requested.emit(self.written)
+        super().mousePressEvent(event)
+
+    def resizeEvent(self, event):
+        fm = self.label.fontMetrics()
+        self.label.setText(
+            fm.elidedText(self._name, Qt.TextElideMode.ElideMiddle,
+                          max(40, self.width() - 46))
+        )
+        super().resizeEvent(event)

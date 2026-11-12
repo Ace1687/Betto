@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass
 from typing import Iterator
 
+import files
 from brains import llm, router, selector
 from config import config
 from memory.store import MemoryStore
@@ -31,13 +32,17 @@ class Plan:
 
     @property
     def streams(self) -> bool:
-        return self.intent in ("chat", "search")
+        return self.intent in ("chat", "search", "file")
 
 
 class Engine:
     def __init__(self):
         self.memory = MemoryStore()
         self.tasks = TaskManager()
+        # Files written during the turn just finished, for the front-end
+        # to offer. Cleared at the start of every turn.
+        self.written: list = []
+        self.refused: list = []
         self.history: list[dict] = [{"role": "system", "content": config.system_prompt}]
 
     # ── routing ──────────────────────────────────────────────────────────
@@ -63,8 +68,8 @@ class Engine:
         return router.route(text)
 
     def is_streaming_intent(self, intent: str) -> bool:
-        """Chat and search produce a model response; tasks and memory are instant."""
-        return intent in ("chat", "search")
+        """Anything the model writes. Tasks and memory are instant."""
+        return intent in ("chat", "search", "file")
 
     # ── instant intents ──────────────────────────────────────────────────
 
@@ -333,6 +338,108 @@ class Engine:
         finally:
             self._record(collected)
 
+    # ── writing files ────────────────────────────────────────────────────
+
+    FILE_BRIEF = (
+        "He has asked you to produce a file.\n\n"
+        "Put the complete contents in ONE fenced code block with its language "
+        "tag, and put a line of the form\n"
+        "    FILE: short-name.ext\n"
+        "on its own, immediately before the fence. Choose a short, lowercase, "
+        "descriptive filename.\n\n"
+        "Write the whole file. No placeholders, no '...', no 'rest of the code "
+        "goes here'. One short sentence before the FILE: line saying what it "
+        "does, and nothing after the closing fence."
+    )
+
+    NOTE_BRIEF = (
+        "He has asked you to write a note. Write it as Markdown, starting "
+        "with a single `# Title` line, then the note itself. Write only the "
+        "note - no preamble, no commentary about what you are about to do, "
+        "and nothing after it. It will be saved to a file exactly as you "
+        "write it."
+    )
+
+    def stream_file(
+        self, text: str, model: str | None = None, cancel: threading.Event | None = None
+    ) -> Iterator[str]:
+        """Answer, then write what was produced to disk.
+
+        The writing happens after the stream finishes rather than as tokens
+        arrive: a half-streamed file is not a file, and pressing Stop should
+        leave nothing behind. If the generator is closed early the loop raises
+        and this never reaches the write.
+        """
+        brief = self.NOTE_BRIEF if router.wants_prose(text) else self.FILE_BRIEF
+        self.history.append({"role": "user", "content": text})
+        system = self._system_with_memory(text) + "\n\n" + brief
+        messages = self._context(system)
+
+        collected: list[str] = []
+        try:
+            for token in llm.stream_chat(
+                messages, model=model, think=config.think, cancel=cancel
+            ):
+                collected.append(token)
+                yield token
+            for line in self._save(("".join(collected)), text):
+                collected.append(line)
+                yield line
+        finally:
+            self._record(collected)
+
+    def _save(self, reply: str, request: str) -> Iterator[str]:
+        """Write every file the reply contains, and narrate it."""
+        if not config.write_files:
+            return
+        candidates = files.extract(reply, request)
+        if not candidates and router.wants_prose(request):
+            # Models answer 'write me a note about X' with the note itself,
+            # not with a fenced block, and they are not wrong to. Take the
+            # reply as the note rather than making him ask twice.
+            body = files.strip_file_lines(reply).strip()
+            if body:
+                candidates = [
+                    files.Candidate(
+                        name=files.infer_name(body, "markdown", request),
+                        content=body,
+                        language="markdown",
+                        named_by_model=False,
+                    )
+                ]
+        if not candidates:
+            yield "\n\n_(Nothing in that reply looked like a file. Ask again " \
+                  "naming the file, or use the Save button on the code block.)_"
+            return
+
+        for candidate in candidates:
+            try:
+                written = files.write(
+                    candidate.name, candidate.content, candidate.language
+                )
+            except files.FileRefused as refusal:
+                self.refused.append(str(refusal))
+                yield f"\n\n**Not written.** {refusal}"
+            except OSError as exc:
+                self.refused.append(str(exc))
+                yield f"\n\n**Could not write {candidate.name}:** {exc}"
+            else:
+                self.written.append(written)
+                where = "vault Inbox" if written.is_note else "Betto files"
+                yield f"\n\nSaved **{written.name}** to your {where}."
+
+    def save_snippet(self, content: str, language: str = "", name: str = ""):
+        """Write one block on demand - the Save button, and /write.
+
+        Separate from the streaming path so saving something Betto said three
+        messages ago doesn't involve the model at all.
+        """
+        if not name:
+            name = files.infer_name(content, language, "snippet")
+        written = files.write(name, content, language)
+        self.written = [written]
+        return written
+
     def stream_reply(
         self,
         intent: str,
@@ -340,8 +447,12 @@ class Engine:
         model: str | None = None,
         cancel: threading.Event | None = None,
     ) -> Iterator[str]:
+        self.written = []
+        self.refused = []
         if intent == "search":
             yield from self.stream_search(text, model, cancel)
+        elif intent == "file":
+            yield from self.stream_file(text, model, cancel)
         else:
             yield from self.stream_chat(text, model, cancel)
 

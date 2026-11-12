@@ -68,5 +68,56 @@ class ModelLabels(unittest.TestCase):
         self.assertEqual(router._parse('{"intent":"answer","kind":"wat"}'), ("chat", "general"))
 
 
+class FileRequests(unittest.TestCase):
+    """The file intent is regex-only, like task and memory: the 0.8B
+    classifier gets no vote on something that writes to disk."""
+
+    def test_asking_for_a_file_routes_to_file(self):
+        for q in [
+            "write a python script that renames every file in a folder",
+            "make me a script to resize photos",
+            "save this as notes.md",
+            "save it to a file",
+            "put that in a file",
+            "create a file with the servo wiring",
+            "write me a note about servo motors",
+            "make a markdown note",
+        ]:
+            with self.subTest(q=q):
+                self.assertEqual(router._regex_intent(q), "file")
+
+    def test_a_memory_command_is_still_a_memory(self):
+        """'make a note that X' is a fact to remember; 'a note about X' is a
+        document. The difference is 'that' versus 'about'."""
+        self.assertEqual(
+            router._regex_intent("make a note that I prefer dark mode"), "memory"
+        )
+        self.assertEqual(
+            router._regex_intent("remember my exam is on the 14th"), "memory"
+        )
+
+    def test_ordinary_code_questions_are_not_file_requests(self):
+        for q in [
+            "write a function to reverse a list",
+            "how do I open a file in python?",
+            "what is a file descriptor?",
+            "explain how a servo motor works",
+        ]:
+            with self.subTest(q=q):
+                self.assertNotEqual(router._regex_intent(q), "file")
+
+    def test_task_commands_still_win(self):
+        self.assertEqual(router._regex_intent("add task write the report"), "task")
+
+    def test_classify_returns_file_directly_with_a_code_kind(self):
+        decision = router.classify("write a python script that renames files")
+        self.assertEqual(decision.intent, "file")
+        self.assertEqual(decision.kind, "code")
+        self.assertEqual(decision.source, "regex")
+
+    def test_the_model_cannot_invent_a_file_intent(self):
+        self.assertIsNone(router._parse('{"intent":"file","kind":"code"}'))
+
+
 if __name__ == "__main__":
     unittest.main()

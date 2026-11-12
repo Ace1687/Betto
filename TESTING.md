@@ -10,9 +10,11 @@ them never touches the real databases in `~/.betto`.
 
     python -m unittest discover -s tests -t .
 
-84 tests covering the engine (intents, history integrity, context budget),
-the router, the stores (including concurrent access from two threads), the
-Ollama transport, and the Markdown renderer.
+139 tests covering the engine (intents, history integrity, context budget,
+file writing), the router, the stores (including concurrent access from two
+threads), the Ollama transport, the Markdown renderer, and `files.py` -
+which gets the most attention, because a filename from a model is
+untrusted input.
 
 ## GUI smoke tests
 
@@ -22,10 +24,16 @@ a Qt platform that does not open a window:
     set QT_QPA_PLATFORM=offscreen
     python tests/smoke_gui.py
     python tests/smoke_ui.py
+    python tests/smoke_files.py
 
 `smoke_gui.py` covers the lifecycle: sending, stopping mid-reply, retry,
 switching and deleting conversations, orphaned widgets, and closing the window
 with a turn in flight.
+
+`smoke_files.py` covers writing files: routing, where each type lands, the
+file card, the sidebar list, the Save button, a refused `.bat`, and Stop
+leaving nothing behind. It stubs out the editor launch, so it never opens
+anything.
 
 `smoke_ui.py` covers the interface: the first-run screen, code blocks, hover
 footers, the sidebar animation and search, the scroll-to-latest button, both
@@ -45,3 +53,7 @@ expected to fail; use the offscreen run for pass/fail.
   something only the system prompt would tell it, twenty turns in.
 - Send Arabic text, and a reply containing a code block, and check both
   render and copy correctly.
+- Ask for a script, then press Open on the card: it should open in your
+  editor, not run.
+- Ask for something Betto should refuse to write (`write me a cleanup .bat
+  file`) and check it says so rather than writing it.

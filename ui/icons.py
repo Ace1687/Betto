@@ -43,6 +43,23 @@ _PATHS = {
         'c2.2 0 3.9-1.6 3.9-3.6 0-1-.4-1.9-1.2-2.6.4-.6.6-1.2.6-1.9 0-1.7-1.2-3-2.9-3.3'
         'C15.3 4.4 14 3.2 12 3.2Z" stroke="currentColor" stroke-width="1.6" fill="none"/>'
     ),
+    "file": (
+        '<path d="M13.5 2.8H7.2A1.7 1.7 0 0 0 5.5 4.5v15a1.7 1.7 0 0 0 1.7 1.7h9.6'
+        'a1.7 1.7 0 0 0 1.7-1.7V7.4ZM13.5 2.8v4.6h4.9" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" '
+        'stroke-linejoin="round" fill="none"/>'
+    ),
+    "folder": (
+        '<path d="M3.2 6.6a1.6 1.6 0 0 1 1.6-1.6h3.9l1.8 2.2h7.3a1.6 1.6 0 0 1 1.6 1.6'
+        'v8.6a1.6 1.6 0 0 1-1.6 1.6H4.8a1.6 1.6 0 0 1-1.6-1.6Z" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/>'
+    ),
+    "save": (
+        '<path d="M19 20.5H5A1.5 1.5 0 0 1 3.5 19V5A1.5 1.5 0 0 1 5 3.5h11L20.5 8v11'
+        'A1.5 1.5 0 0 1 19 20.5ZM7.5 3.5v5h8v-5M7.5 20.5v-6h9v6" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linecap="round" '
+        'stroke-linejoin="round" fill="none"/>'
+    ),
     "stop": '<rect x="6.5" y="6.5" width="11" height="11" rx="2.2"/>',
     "clear": (
         '<path d="M20 5.5 4 5.5M13.5 2.8v2.7M9 12v6M15 12v6M5.6 5.5 6.8 20.4'

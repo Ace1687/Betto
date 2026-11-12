@@ -242,3 +242,164 @@ class TaskCommandShapes(unittest.TestCase):
 
     def test_done_without_an_id_asks_rather_than_guessing(self):
         self.assertIn("Which task", self.e.handle_task("mark that task done"))
+
+
+class FileWriting(unittest.TestCase):
+    """The streaming path that ends in a file on disk."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.work = Path(tempfile.mkdtemp(prefix="betto-ew-"))
+        config.files_dir = self.work
+        config.notes_dir = self.work
+        self.e = Engine()
+        self._real = llm.stream_chat
+
+    def tearDown(self):
+        llm.stream_chat = self._real
+        config.files_dir = None
+        config.notes_dir = None
+
+    def reply_with(self, text):
+        llm.stream_chat = FakeStream(tuple(text))
+
+    def test_a_named_block_is_written(self):
+        self.reply_with(
+            "Here you go.\n\nFILE: renamer.py\n```python\nimport os\nprint(1)\n```"
+        )
+        out = "".join(self.e.stream_reply("file", "write a script that renames files"))
+        self.assertEqual(len(self.e.written), 1)
+        written = self.e.written[0]
+        self.assertEqual(written.name, "renamer.py")
+        self.assertIn("import os", written.path.read_text(encoding="utf-8"))
+        self.assertIn("Saved **renamer.py**", out)
+
+    def test_the_file_is_mentioned_in_history(self):
+        """So the next turn knows it exists and can refer to it."""
+        self.reply_with("FILE: a.py\n```python\nimport os\nprint(1)\n```")
+        list(self.e.stream_reply("file", "write a script"))
+        self.assertIn("Saved **a.py**", self.e.history[-1]["content"])
+
+    def test_stopping_mid_stream_writes_nothing(self):
+        """A half-streamed file is not a file."""
+        self.reply_with("FILE: a.py\n```python\nimport os\nprint(1)\n```")
+        gen = self.e.stream_reply("file", "write a script")
+        next(gen)
+        gen.close()
+        self.assertEqual(self.e.written, [])
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_an_executable_name_is_refused_and_said_so(self):
+        self.reply_with("FILE: cleanup.bat\n```\ndel *.tmp\ndel *.log\n```")
+        out = "".join(self.e.stream_reply("file", "write me a cleanup script"))
+        self.assertEqual(self.e.written, [])
+        self.assertEqual(len(self.e.refused), 1)
+        self.assertIn("Not written", out)
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_a_reply_with_no_code_says_nothing_was_written(self):
+        self.reply_with("I would rather talk about it first.")
+        out = "".join(self.e.stream_reply("file", "write me a script"))
+        self.assertEqual(self.e.written, [])
+        self.assertIn("looked like a file", out)
+
+    def test_two_blocks_become_two_files(self):
+        self.reply_with(
+            "FILE: a.py\n```python\nimport os\nprint(1)\n```\n"
+            "FILE: b.md\n```markdown\n# Notes\n\nthings\n```"
+        )
+        list(self.e.stream_reply("file", "write a script and a note"))
+        self.assertEqual([w.name for w in self.e.written], ["a.py", "b.md"])
+
+    def test_written_is_cleared_between_turns(self):
+        self.reply_with("FILE: a.py\n```python\nimport os\nprint(1)\n```")
+        list(self.e.stream_reply("file", "write a script"))
+        self.assertEqual(len(self.e.written), 1)
+        self.reply_with("just talking")
+        list(self.e.stream_reply("chat", "hello"))
+        self.assertEqual(self.e.written, [])
+
+    def test_writing_can_be_switched_off(self):
+        config.write_files = False
+        try:
+            self.reply_with("FILE: a.py\n```python\nimport os\nprint(1)\n```")
+            list(self.e.stream_reply("file", "write a script"))
+            self.assertEqual(self.e.written, [])
+            self.assertEqual(list(self.work.iterdir()), [])
+        finally:
+            config.write_files = True
+
+    def test_save_snippet_needs_no_model(self):
+        written = self.e.save_snippet("print('hi')\nprint('there')", "python")
+        self.assertTrue(written.path.exists())
+        self.assertTrue(written.name.endswith(".py"))
+
+    def test_save_snippet_honours_an_explicit_name(self):
+        written = self.e.save_snippet("x = 1\ny = 2", "python", "config.py")
+        self.assertEqual(written.name, "config.py")
+
+
+class NoteWriting(unittest.TestCase):
+    """Notes are prose, and models answer prose requests with prose."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.notes = Path(tempfile.mkdtemp(prefix="betto-notes-"))
+        config.files_dir = self.notes
+        config.notes_dir = self.notes
+        self.e = Engine()
+        self._real = llm.stream_chat
+
+    def tearDown(self):
+        llm.stream_chat = self._real
+        config.files_dir = None
+        config.notes_dir = None
+
+    def test_a_prose_reply_to_a_note_request_becomes_the_note(self):
+        """The model writes the note instead of a fenced block, which is the
+        sensible thing to do. Asking him to request it twice is not."""
+        llm.stream_chat = FakeStream(
+            ("# Servo motors\n\n", "They rotate to a commanded angle.")
+        )
+        out = "".join(self.e.stream_reply("file", "write me a note about servo motors"))
+        self.assertEqual(len(self.e.written), 1)
+        written = self.e.written[0]
+        self.assertEqual(written.name, "servo-motors.md")
+        self.assertIn("rotate", written.path.read_text(encoding="utf-8"))
+        self.assertIn("Saved", out)
+
+    def test_a_prose_reply_to_a_code_request_is_not_saved(self):
+        """Only note-shaped requests get the fallback - otherwise a chatty
+        answer about a script would be filed as one."""
+        llm.stream_chat = FakeStream(("I would need to know the folder first.",))
+        out = "".join(self.e.stream_reply("file", "write a python script for me"))
+        self.assertEqual(self.e.written, [])
+        self.assertIn("looked like a file", out)
+
+    def test_a_fenced_note_still_wins_over_the_fallback(self):
+        llm.stream_chat = FakeStream(
+            ("FILE: chosen.md\n```markdown\n# Chosen\n\nbody\n```",)
+        )
+        list(self.e.stream_reply("file", "write me a note about things"))
+        self.assertEqual([w.name for w in self.e.written], ["chosen.md"])
+
+
+class FileRequestKind(unittest.TestCase):
+    def test_a_note_asks_for_a_writing_model_not_a_coder(self):
+        from brains import router
+
+        self.assertEqual(router.classify("write me a note about servos").kind, "reason")
+        self.assertEqual(router.classify("write a python script file").kind, "code")
+
+    def test_wants_prose_recognises_documents(self):
+        from brains import router
+
+        for text in ["write me a note on X", "make a readme file",
+                     "write a summary file", "create a checklist file"]:
+            with self.subTest(text=text):
+                self.assertTrue(router.wants_prose(text))
+        self.assertFalse(router.wants_prose("write a python script that sorts"))

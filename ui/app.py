@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import files
 from brains import llm
 from brains.engine import Engine
 from config import config
@@ -40,6 +41,8 @@ from ui.widgets import (
     ChatBubble,
     ChatRow,
     ExampleCard,
+    FileCard,
+    FileRow,
     ListRow,
     MessageRow,
     TypingIndicator,
@@ -60,8 +63,8 @@ EXAMPLES = [
         "write a python script that renames every file in a folder",
     ),
     (
-        "Remember a detail",
-        "remember my biology exam is worth 40 percent",
+        "Make a file",
+        "write a python script that renames every photo in a folder",
     ),
 ]
 
@@ -129,6 +132,7 @@ class ChatWorker(QObject):
     planned = pyqtSignal(object)
     instant = pyqtSignal(str)
     token = pyqtSignal(str)
+    wrote = pyqtSignal(list)
     finished = pyqtSignal()
     failed = pyqtSignal(str)
 
@@ -171,6 +175,8 @@ class ChatWorker(QObject):
                 # collector, so the engine's own `finally` - the one that
                 # repairs history after a Stop - runs before this turn ends.
                 stream.close()
+            if self.engine.written and not self._cancel.is_set():
+                self.wrote.emit(list(self.engine.written))
         except Exception as exc:  # surfaced in the transcript, never swallowed
             self.failed.emit(str(exc))
             return
@@ -359,6 +365,14 @@ class BettoWindow(QWidget):
         self.mem_list.setSpacing(SPACE["xs"])
         outer.addLayout(self.mem_list)
 
+        outer.addSpacing(SPACE["sm"])
+
+        self.file_heading = self._heading("FILES", "file")
+        outer.addLayout(self.file_heading)
+        self.file_list = QVBoxLayout()
+        self.file_list.setSpacing(SPACE["xs"])
+        outer.addLayout(self.file_list)
+
         outer.addStretch(1)
 
 
@@ -488,7 +502,8 @@ class BettoWindow(QWidget):
         self.clear_btn.setIcon(icons.icon("clear", p.text_muted, 19))
         self.send_btn.setIcon(icons.icon("send", p.on_primary, 17))
 
-        for row in (self.chat_heading, self.task_heading, self.mem_heading):
+        for row in (self.chat_heading, self.task_heading, self.mem_heading,
+                    self.file_heading):
             row._glyph.setPixmap(
                 icons.icon(row._icon_name, p.text_muted, 16).pixmap(16, 16)
             )
@@ -501,6 +516,9 @@ class BettoWindow(QWidget):
             item = self.transcript_layout.itemAt(i).widget()
             if isinstance(item, MessageRow):
                 item.bubble.apply_palette(p)
+                item.fit_to(available)
+            elif isinstance(item, FileCard):
+                item.apply_palette(p)
                 item.fit_to(available)
 
         self.refresh_sidebar()
@@ -611,6 +629,7 @@ class BettoWindow(QWidget):
         row = MessageRow(bubble, role)
         bubble.row = row
         row.regenerate.connect(self.regenerate)
+        bubble.save_requested.connect(self.on_save_block)
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
         row.fit_to(self._available_width())
@@ -680,11 +699,11 @@ class BettoWindow(QWidget):
         return max(240, self.scroll.viewport().width() - m.left() - m.right())
 
     def relayout_bubbles(self) -> None:
-        """Re-fit every bubble to the current transcript width."""
+        """Re-fit every bubble and file card to the transcript width."""
         available = self._available_width()
         for i in range(self.transcript_layout.count()):
             row = self.transcript_layout.itemAt(i).widget()
-            if isinstance(row, MessageRow):
+            if isinstance(row, (MessageRow, FileCard)):
                 row.fit_to(available)
 
     def resizeEvent(self, event):
@@ -874,6 +893,7 @@ class BettoWindow(QWidget):
         self.worker.planned.connect(self.on_planned)
         self.worker.instant.connect(self.on_instant)
         self.worker.token.connect(self.on_token)
+        self.worker.wrote.connect(self.on_files_written)
         self.worker.finished.connect(self.on_reply_done)
         self.worker.failed.connect(self.on_reply_failed)
         self.thread.start()
@@ -954,7 +974,12 @@ class BettoWindow(QWidget):
             return
         self._paint_timer.stop()
         self._flush_tokens()
+        # The FILE: marker is an instruction to Betto, not something to read.
+        # Once the file exists the line has done its job, so it comes out of
+        # the bubble - the card underneath says what was written.
+        self._buffer = files.strip_file_lines(self._buffer) or self._buffer
         if self.active_bubble is not None:
+            self.active_bubble.set_text(self._buffer)
             # Measurement can settle properly now the text has stopped
             # changing.
             self.active_bubble.end_streaming()
@@ -1006,6 +1031,25 @@ class BettoWindow(QWidget):
     def refresh_sidebar(self) -> None:
         self._fill(self.task_list, self.engine.tasks.list("pending"), "task")
         self._fill(self.mem_list, self.engine.memory.recent(5), "memory")
+        self.refresh_files()
+
+    def refresh_files(self) -> None:
+        while self.file_list.count():
+            discard(self.file_list.takeAt(0).widget())
+        try:
+            recent = files.recent(6)
+        except OSError:
+            recent = []
+        if not recent:
+            hint = QLabel("Nothing written yet")
+            hint.setObjectName("emptyHint")
+            hint.setWordWrap(True)
+            self.file_list.addWidget(hint)
+            return
+        for written in recent:
+            row = FileRow(written, self.palette_)
+            row.open_requested.connect(self.open_written)
+            self.file_list.addWidget(row)
 
     def on_search(self, text: str) -> None:
         self._chat_filter = text.strip()
@@ -1101,6 +1145,54 @@ class BettoWindow(QWidget):
                 self.on_task_deleted if kind == "task" else self.on_memory_deleted
             )
             layout.addWidget(row)
+
+    # ── files ────────────────────────────────────────────────────────────
+
+    def on_files_written(self, written: list) -> None:
+        """Show a card for each file the turn produced."""
+        if getattr(self, "_closing", False):
+            return
+        for item in written:
+            card = FileCard(item, self.palette_)
+            card.fit_to(self._available_width())
+            card.open_requested.connect(self.open_written)
+            card.reveal_requested.connect(self.reveal_written)
+            self.transcript_layout.insertWidget(
+                self.transcript_layout.count() - 2, card
+            )
+            motion.fade_in(card, DURATION["fast"])
+        self.refresh_files()
+        QTimer.singleShot(10, self.scroll_to_bottom)
+
+    def on_save_block(self, code: str, language: str) -> None:
+        """The Save button on a code block, for anything Betto said earlier."""
+        try:
+            written = self.engine.save_snippet(code, language)
+        except files.FileRefused as refusal:
+            self.add_message(str(refusal), "system")
+            return
+        except OSError as exc:
+            self.add_message(f"Could not write that: {exc}", "system")
+            return
+        self.on_files_written([written])
+
+    def open_written(self, written) -> None:
+        self._file_action(files.open_file, written)
+
+    def reveal_written(self, written) -> None:
+        self._file_action(files.reveal, written)
+
+    def _file_action(self, action, written) -> None:
+        try:
+            self.set_status(action(written.path), "idle")
+        except files.FileRefused as refusal:
+            self.set_status("Can't open that", "offline")
+            self.add_message(str(refusal), "system")
+        except OSError as exc:
+            self.set_status("Can't open that", "offline")
+            self.add_message(f"Could not open {written.name}: {exc}", "system")
+        else:
+            QTimer.singleShot(2500, lambda: self.set_status("Ready", "idle"))
 
     def on_task_done(self, task_id: int) -> None:
         self.engine.tasks.complete(task_id)

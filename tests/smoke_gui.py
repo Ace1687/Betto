@@ -20,6 +20,10 @@ from config import config
 
 config.data_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-gui-"))
 config.use_llm_router = False
+# Writing files is a real side effect: redirect it, or a smoke run
+# drops scripts on the actual Desktop.
+config.files_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-out-"))
+config.notes_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-notes-"))
 
 import time
 

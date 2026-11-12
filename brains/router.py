@@ -36,6 +36,16 @@ from config import config
 #   "forget it, let's move on"                 -> "Which memory ID?"
 #   "what is a servo motor?"                   -> a web search
 _RULES: list[tuple[str, list[str]]] = [
+    # Files first: 'save this as notes.md' would otherwise be caught by
+    # memory's 'save this'.
+    ("file", [
+        r"\b(write|create|make|generate|build|save)\b[^.?!]{0,40}\b(file|script|program)\b",
+        r"\bsave\b[^.?!]{0,30}\b(as|to|into)\b[^.?!]{0,30}\.[a-z0-9]{1,5}\b",
+        r"\b(write|put|save)\b[^.?!]{0,20}\b(it|this|that|the code)\b[^.?!]{0,20}\b(to|in|into)\b[^.?!]{0,15}\bfile\b",
+        r"\b(write|create|make)\b[^.?!]{0,20}\bnotes?\b[^.?!]{0,10}\b(about|on|for|summar\w+)\b",
+        r"\bnote file\b", r"\bmarkdown note\b",
+        r"^/write\b",
+    ]),
     ("task", [
         r"\badd (a |an |the )?(new )?task\b",
         r"\bnew task\b", r"\bcreate (a |an )?task\b",
@@ -78,7 +88,13 @@ _NOT_A_MEMORY_COMMAND = re.compile(
     r"\b(do|did|can|could|would|will) you (still |ever )?remember\b", re.I
 )
 
-INTENTS = ("task", "memory", "search", "tool", "chat")
+# A file request that wants words rather than code.
+_WANTS_PROSE = re.compile(
+    r"\b(note|notes|summary|summarise|summarize|outline|essay|letter|plan|checklist|markdown|readme|documentation|docs|report)\b",
+    re.I,
+)
+
+INTENTS = ("task", "memory", "search", "tool", "file", "chat")
 
 # Signals that a request is about code, used when the model is unavailable.
 _CODE_HINTS = re.compile(
@@ -91,6 +107,11 @@ _REASON_HINTS = re.compile(
     r"design|approach|trade-?off|should i|pros and cons)\b",
     re.I,
 )
+
+
+def wants_prose(text: str) -> bool:
+    """Whether a file request is asking for words rather than code."""
+    return bool(_WANTS_PROSE.search(text))
 
 
 def route(text: str) -> str:
@@ -233,6 +254,12 @@ def classify(text: str) -> Decision:
     if fast in ("task", "memory", "tool"):
         # Unambiguous and cheap to act on — no model call needed.
         return Decision(fast, "quick", "regex")
+    if fast == "file":
+        # Writing a file still needs a model to produce the content. A note
+        # is prose, though, and handing it to a coding model gets you a
+        # coding model's idea of prose.
+        kind = "reason" if _WANTS_PROSE.search(text) else "code"
+        return Decision("file", kind, "regex")
 
     stripped = text.strip()
     if _GREETING.match(stripped):

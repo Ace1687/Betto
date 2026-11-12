@@ -6,6 +6,7 @@ front-ends behave identically.
 
 import sys
 
+import files
 from brains import llm
 from brains.engine import Engine
 from config import config
@@ -27,6 +28,9 @@ def handle_slash(text: str) -> bool:
             "Commands:\n"
             "  /tasks              — list pending tasks\n"
             "  /memory             — list what Betto remembers\n"
+            "  /files              — list files Betto has written\n"
+            "  /open <n>           — open one of them in your editor\n"
+            "  /write [name]       — save the last code block to a file\n"
             "  /run <cmd>          — execute shell command\n"
             "  /model <name>       — switch Ollama model\n"
             "  /model auto         — let Betto pick per message\n"
@@ -60,6 +64,48 @@ def handle_slash(text: str) -> bool:
             )
             + ("\n  (auto: Betto picks per message)" if config.auto_model else "")
         )
+        return True
+
+    if text == "/files":
+        recent = files.recent(10)
+        if not recent:
+            cli.print_info("Nothing written yet.")
+            return True
+        cli.print_info(
+            "\n".join(
+                f"  [{i}] {f.name}  ({f.size:,} bytes)  {f.path.parent}"
+                for i, f in enumerate(recent, 1)
+            )
+        )
+        return True
+
+    if text.startswith("/open"):
+        recent = files.recent(10)
+        argument = text[5:].strip()
+        if not recent:
+            cli.print_error("Nothing written yet.")
+            return True
+        if not argument.isdigit() or not 1 <= int(argument) <= len(recent):
+            cli.print_error(f"Which one? /open 1 to /open {len(recent)}.")
+            return True
+        try:
+            cli.print_info(files.open_file(recent[int(argument) - 1].path))
+        except (files.FileRefused, OSError) as exc:
+            cli.print_error(str(exc))
+        return True
+
+    if text.startswith("/write"):
+        block = last_code_block()
+        if block is None:
+            cli.print_error("No code block in the last reply to save.")
+            return True
+        code, language = block
+        try:
+            written = engine.save_snippet(code, language, text[6:].strip())
+        except (files.FileRefused, OSError) as exc:
+            cli.print_error(str(exc))
+        else:
+            cli.print_info(f"Wrote {written.describe()}")
         return True
 
     if text == "/clear":
@@ -103,6 +149,17 @@ def handle_slash(text: str) -> bool:
     return False
 
 
+def last_code_block() -> tuple[str, str] | None:
+    """The most recent fenced block Betto produced, for /write."""
+    for message in reversed(engine.history):
+        if message["role"] != "assistant":
+            continue
+        found = files.extract(message["content"], "")
+        if found:
+            return found[-1].content, found[-1].language
+    return None
+
+
 def answer(text: str) -> None:
     """One turn. Routing and the reply both report what they chose."""
     try:
@@ -125,6 +182,8 @@ def answer(text: str) -> None:
     if not plan.preloaded:
         cli.print_info("loading that model — first reply will be slow")
     cli.stream_response(engine.stream_reply(plan.intent, text, plan.model))
+    for written in engine.written:
+        cli.print_info(f"wrote {written.path}  (/open 1 to read it)")
 
 
 def run():
