@@ -10,11 +10,11 @@ them never touches the real databases in `~/.betto`.
 
     python -m unittest discover -s tests -t .
 
-139 tests covering the engine (intents, history integrity, context budget,
+168 tests covering the engine (intents, history integrity, context budget,
 file writing), the router, the stores (including concurrent access from two
-threads), the Ollama transport, the Markdown renderer, and `files.py` -
-which gets the most attention, because a filename from a model is
-untrusted input.
+threads), the Ollama transport, the Markdown renderer, the activity journal,
+the per-language coding packs, and `files.py` - which gets the most
+attention, because a filename from a model is untrusted input.
 
 ## GUI smoke tests
 

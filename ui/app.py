@@ -13,12 +13,20 @@ Design notes:
 import sys
 import threading
 
-from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut, QTextOption
+from PyQt6.QtCore import (
+    QObject,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtProperty,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QColor, QKeySequence, QPainter, QShortcut, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -35,7 +43,7 @@ from brains import llm
 from brains.engine import Engine
 from config import config
 from memory.chats import ChatStore
-from ui import icons, motion
+from ui import glow, icons, motion
 from ui.theme import DURATION, PALETTES, SIDEBAR_WIDTH, SPACE, stylesheet
 from ui.widgets import (
     ChatBubble,
@@ -205,6 +213,11 @@ class BettoWindow(QWidget):
         self._first_run = None
         self._chat_filter = ""
         self._sidebar_anim = None
+        self._glow = glow.Glow()
+        # Rises while she is working, settles when she stops. One
+        # animation, not a loop: a continuous pulse would repaint the whole
+        # window at 60fps while the CPU is busy generating.
+        self._glow_level = 1.0
 
         # Streamed tokens are painted on a timer rather than per token.
         self._paint_timer = QTimer(self)
@@ -492,6 +505,7 @@ class BettoWindow(QWidget):
         self.palette_ = PALETTES[name]
         p = self.palette_
 
+        self._glow.invalidate()
         self.setStyleSheet(stylesheet(p))
 
         self.sidebar_btn.setIcon(icons.icon("sidebar", p.text_muted, 19))
@@ -508,6 +522,8 @@ class BettoWindow(QWidget):
                 icons.icon(row._icon_name, p.text_muted, 16).pixmap(16, 16)
             )
 
+        self._neon(self.send_btn, p.primary, 26)
+        self._neon(self.new_chat_btn, p.primary, 20)
         self.typing.apply_palette(p)
         for row in self._chat_rows.values():
             row.apply_palette(p)
@@ -523,6 +539,24 @@ class BettoWindow(QWidget):
 
         self.refresh_sidebar()
         self.refresh_chats(force=True)
+
+    def _neon(self, widget, colour: str, blur: int) -> None:
+        """Put a coloured halo under a button so it reads as lit.
+
+        Only on the two brand-coloured buttons. A drop shadow forces the
+        widget through an offscreen pixmap on every repaint, which is fine
+        for two small buttons and would not be for a transcript.
+        """
+        if config.glow <= 0:
+            widget.setGraphicsEffect(None)
+            return
+        halo = QGraphicsDropShadowEffect(widget)
+        halo.setBlurRadius(blur)
+        halo.setOffset(0, 2)
+        tint = QColor(colour)
+        tint.setAlpha(150 if self.palette_.name == "dark" else 90)
+        halo.setColor(tint)
+        widget.setGraphicsEffect(halo)
 
     def toggle_theme(self) -> None:
         name = "dark" if config.theme == "light" else "light"
@@ -547,9 +581,14 @@ class BettoWindow(QWidget):
 
     # ── status ───────────────────────────────────────────────────────────
 
+    # How much brighter the room gets while she is thinking. Subtle on
+    # purpose - it should read as the machine waking up, not as a disco.
+    GLOW_WORKING = 1.5
+
     def set_status(self, text: str, state: str) -> None:
         self.status.setText(text)
         self.status.setProperty("state", state)
+        self.set_glow(self.GLOW_WORKING if state == "thinking" else 1.0)
         # Qt needs an explicit restyle when a dynamic property drives the look.
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
@@ -705,6 +744,39 @@ class BettoWindow(QWidget):
             row = self.transcript_layout.itemAt(i).widget()
             if isinstance(row, (MessageRow, FileCard)):
                 row.fit_to(available)
+
+    # ── the lit background ───────────────────────────────────────────────
+
+    def paintEvent(self, event):
+        if config.glow <= 0:
+            return super().paintEvent(event)
+        painter = QPainter(self)
+        painter.drawPixmap(
+            0,
+            0,
+            self._glow.pixmap(
+                self.size(),
+                self.palette_,
+                config.glow * self._glow_level,
+                self.devicePixelRatioF(),
+            ),
+        )
+        painter.end()
+
+    def _get_glow_level(self) -> float:
+        return self._glow_level
+
+    def _set_glow_level(self, value: float) -> None:
+        self._glow_level = value
+        self.update()
+
+    glow_level = pyqtProperty(float, fget=_get_glow_level, fset=_set_glow_level)
+
+    def set_glow(self, level: float) -> None:
+        if abs(level - self._glow_level) < 0.01:
+            return
+        motion.animate(self, b"glow_level", self._glow_level, level,
+                       DURATION["slow"], motion.EASE_IN_OUT)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

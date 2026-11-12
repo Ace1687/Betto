@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from typing import Iterator
 
 import files
-from brains import llm, router, selector
+import journal
+from brains import coding, llm, router, selector
 from config import config
 from memory.store import MemoryStore
 from tasks.manager import TaskManager
@@ -39,6 +40,7 @@ class Engine:
     def __init__(self):
         self.memory = MemoryStore()
         self.tasks = TaskManager()
+        self.journal = journal.Journal()
         # Files written during the turn just finished, for the front-end
         # to offer. Cleared at the start of every turn.
         self.written: list = []
@@ -50,6 +52,13 @@ class Engine:
     def plan(self, text: str) -> Plan:
         """Classify the message and pick the model to answer it with."""
         decision = router.classify(text)
+
+        # A message that names a language is a coding message, whatever
+        # the classifier made of it. "what is wrong with main.py" reads as
+        # general conversation and is not; this is what sends it to the
+        # coding model instead of to whatever happens to be warm.
+        if decision.kind != selector.CODE and coding.detect(text):
+            decision.kind = selector.CODE
 
         if not config.auto_model:
             return Plan(
@@ -107,6 +116,7 @@ class Engine:
             if not title:
                 return "Specify the task title. Try: add task finish revision"
             t = self.tasks.add(title)
+            self.journal.record(journal.TASK, f"added task '{t['title']}'")
             return f"Added [{t['id']}] {t['title']}"
 
         if self._LIST.search(text):
@@ -170,6 +180,7 @@ class Engine:
             if not content:
                 return "What should I remember?"
             mid = self.memory.save(content)
+            self.journal.record(journal.FACT, f"remembered '{content[:60]}'")
             return f"Remembered (#{mid})."
 
         return "Try: remember <info> | recall <topic> | forget <id>"
@@ -256,24 +267,41 @@ class Engine:
         return [{"role": "system", "content": system}] + kept
 
     def _system_with_memory(self, text: str) -> str:
-        """The system prompt plus any stored facts relevant to this message.
+        """The system prompt, plus what Betto knows that bears on this turn.
 
-        Saving a memory wrote a row to a database the model never saw, so
-        Betto only "knew" a fact if you typed `recall`. Facts are injected per
-        turn rather than written into history[0], so nothing accumulates and a
-        fact that stops being relevant simply stops being sent.
+        Three blocks, each only when it has something to say:
+
+        * **Facts he asked her to remember.** Saving a memory used to write a
+          row to a database the model never saw, so she only knew a fact if
+          you typed `recall`.
+        * **What she has done.** Files written, tasks added. Without it,
+          "where did you put that script?" was unanswerable the moment the
+          reply fell out of the context window.
+        * **House rules for the language in play**, from `coding/`.
+
+        All of it is assembled per turn rather than written into history[0],
+        so nothing accumulates and anything that stops being relevant stops
+        being sent.
         """
-        base = self.history[0]["content"]
+        parts = [self.history[0]["content"]]
+
         facts = self.memory.search(text, limit=5)
-        if not facts:
-            return base
-        notes = "\n".join(f"- {f['content']}" for f in facts)
-        return (
-            base
-            + "\n\nThings he asked you to remember (use only if relevant to "
-            "what he just said, and don't recite them back):\n"
-            + notes
-        )
+        if facts:
+            notes = "\n".join(f"- {f['content']}" for f in facts)
+            parts.append(
+                "Things he asked you to remember (use only if relevant to "
+                "what he just said, and don't recite them back):\n" + notes
+            )
+
+        briefing = self.journal.briefing()
+        if briefing:
+            parts.append(briefing)
+
+        rules = coding.guidance(text)
+        if rules:
+            parts.append(rules)
+
+        return "\n\n".join(parts)
 
     # ── streaming intents ────────────────────────────────────────────────
 
@@ -425,6 +453,11 @@ class Engine:
                 yield f"\n\n**Could not write {candidate.name}:** {exc}"
             else:
                 self.written.append(written)
+                self.journal.record(
+                    journal.NOTE if written.is_note else journal.FILE,
+                    f"wrote {written.name}",
+                    str(written.path),
+                )
                 where = "vault Inbox" if written.is_note else "Betto files"
                 yield f"\n\nSaved **{written.name}** to your {where}."
 
@@ -437,6 +470,11 @@ class Engine:
         if not name:
             name = files.infer_name(content, language, "snippet")
         written = files.write(name, content, language)
+        self.journal.record(
+            journal.NOTE if written.is_note else journal.FILE,
+            f"saved {written.name}",
+            str(written.path),
+        )
         self.written = [written]
         return written
 

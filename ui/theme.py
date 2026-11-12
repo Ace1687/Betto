@@ -116,6 +116,22 @@ DURATION = {"fast": 120, "base": 180, "slow": 240}
 SIDEBAR_WIDTH = 272
 
 
+def translucent(colour: str, alpha: float) -> str:
+    """A hex colour as rgba, so the lit background shows through it.
+
+    The panels are kept close to opaque. The glow underneath is only a few
+    percent alpha, so letting a little through tints the chrome without
+    moving any text/background pair far enough to matter for contrast.
+    """
+    colour = colour.lstrip("#")
+    r, g, b = (int(colour[i : i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r}, {g}, {b}, {alpha:.2f})"
+
+
+# How much of the lit background each panel lets through.
+PANEL_ALPHA = 0.82
+
+
 def stylesheet(p: Palette) -> str:
     """Full application stylesheet for the given palette."""
     return f"""
@@ -138,7 +154,7 @@ QToolTip {{
 
 /* ── header ───────────────────────────────────────────────────────── */
 QWidget#header {{
-    background: {p.surface};
+    background: {translucent(p.surface, PANEL_ALPHA)};
     border-bottom: 1px solid {p.border};
 }}
 QLabel#wordmark {{
@@ -175,7 +191,7 @@ QLabel#statusPill[state="offline"] {{
 
 /* ── sidebar ──────────────────────────────────────────────────────── */
 QWidget#sidebar {{
-    background: {p.surface_alt};
+    background: {translucent(p.surface_alt, PANEL_ALPHA)};
     border-right: 1px solid {p.border};
 }}
 QLabel#sidebarHeading {{
@@ -254,7 +270,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none
 
 /* ── composer ─────────────────────────────────────────────────────── */
 QWidget#composerBar {{
-    background: {p.surface};
+    background: {translucent(p.surface, PANEL_ALPHA)};
     border-top: 1px solid {p.border};
 }}
 QTextEdit#composer {{

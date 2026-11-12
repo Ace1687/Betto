@@ -29,6 +29,8 @@ def handle_slash(text: str) -> bool:
             "  /tasks              — list pending tasks\n"
             "  /memory             — list what Betto remembers\n"
             "  /files              — list files Betto has written\n"
+            "  /did                — what Betto has done, and where\n"
+            "  /languages          — coding guidance she has loaded\n"
             "  /open <n>           — open one of them in your editor\n"
             "  /write [name]       — save the last code block to a file\n"
             "  /run <cmd>          — execute shell command\n"
@@ -63,6 +65,28 @@ def handle_slash(text: str) -> bool:
                 f"  {'*' if m == config.model else ' '} {m}" for m in models
             )
             + ("\n  (auto: Betto picks per message)" if config.auto_model else "")
+        )
+        return True
+
+    if text == "/did":
+        entries = engine.journal.recent(15)
+        if not entries:
+            cli.print_info("Nothing yet.")
+            return True
+        cli.print_info("\n".join("  " + e.line() for e in entries))
+        return True
+
+    if text == "/languages":
+        from brains import coding
+
+        coding.reload()
+        names = coding.languages_available()
+        if not names:
+            cli.print_error("No coding packs found.")
+            return True
+        cli.print_info(
+            "House rules loaded for: " + ", ".join(names)
+            + f"\n  Edit them in {coding.PACKS}"
         )
         return True
 

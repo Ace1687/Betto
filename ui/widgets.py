@@ -26,6 +26,10 @@ from PyQt6.QtWidgets import (
 from ui import icons, markdown
 from ui.theme import FONT_MONO, RADIUS, SPACE, TYPE, Palette
 
+# Panels sit just off opaque so the lit background tints them. Kept high
+# enough that no text/background pair moves far enough to matter.
+SURFACE_ALPHA = 238
+
 
 def _mono_metrics() -> QFontMetrics:
     """Metrics for the face code actually renders in.
@@ -365,7 +369,9 @@ class ChatBubble(QWidget):
             painter.setPen(QColor(p.border))
             painter.drawPath(path)
         else:
-            painter.fillPath(path, QColor(p.surface))
+            fill = QColor(p.surface)
+            fill.setAlpha(SURFACE_ALPHA)
+            painter.fillPath(path, fill)
             painter.setPen(QColor(p.border))
             painter.drawPath(path)
         painter.end()
@@ -617,7 +623,9 @@ class HoverCard(QWidget):
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
         path.addRoundedRect(rect, RADIUS["sm"], RADIUS["sm"])
-        painter.fillPath(path, QColor(fill))
+        tinted = QColor(fill)
+        tinted.setAlpha(SURFACE_ALPHA)
+        painter.fillPath(path, tinted)
         painter.setPen(QColor(line))
         painter.drawPath(path)
         painter.end()

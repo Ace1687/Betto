@@ -35,6 +35,11 @@ class Config:
     editor: str | None = None
     write_files: bool = True
 
+    # ── look ─────────────────────────────────────────────────────────────
+    # The lit background. 0 turns it off, 1 is the designed level; higher
+    # gets gaudy and starts eating text contrast.
+    glow: float = 1.0
+
     # ── runtime tuning for this machine ──────────────────────────────────
     # Core Ultra 5 125H, Arc iGPU, 15.5 GB shared RAM (no dedicated VRAM).
     #
