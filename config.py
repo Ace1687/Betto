@@ -1,6 +1,17 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+VERSION = "2.1.0"
+
+# Everything Betto keeps lives here, and nowhere else:
+#
+#   settings.json   choices that survive a restart (see settings.py)
+#   chats.db        conversations and their messages
+#   memory.db       facts you asked her to remember
+#   tasks.db        the to-do list
+#   journal.db      what she did, and where
+#   logs/           betto.log, rotated
+#   backups/        a copy of a database, taken before its schema changes
 DATA_DIR = Path.home() / ".betto"
 
 @dataclass
@@ -12,8 +23,6 @@ class Config:
     model: str = "qwen3.5:4b-q4_K_M"
     ollama_url: str = "http://localhost:11434"
     data_dir: Path = DATA_DIR
-    max_context: int = 8
-    stream: bool = True
     # Generous: on CPU-only inference a long answer (a full HTML page, say)
     # can take minutes. Streaming makes this a per-chunk limit, not a total.
     timeout: int = 600
@@ -39,6 +48,15 @@ class Config:
     # The lit background. 0 turns it off, 1 is the designed level; higher
     # gets gaudy and starts eating text contrast.
     glow: float = 1.0
+    # Remembered between runs by settings.py. `window` is {w, h, x, y,
+    # maximized}; None means "use the default size, let Windows place it".
+    sidebar_open: bool = True
+    window: dict | None = None
+
+    # ── Ollama ───────────────────────────────────────────────────────────
+    # Start `ollama serve` if it isn't answering, the way Betto.bat always
+    # did. Set False if you run Ollama some other way and want it left alone.
+    start_ollama: bool = True
 
     # ── runtime tuning for this machine ──────────────────────────────────
     # Core Ultra 5 125H, Arc iGPU, 15.5 GB shared RAM (no dedicated VRAM).

@@ -4,21 +4,31 @@ from config import config
 from db import Db
 
 
+MIGRATIONS = [
+    # 1 - the original schema, tolerant of databases that predate versioning.
+    """
+    CREATE TABLE IF NOT EXISTS tasks (
+        id           INTEGER PRIMARY KEY,
+        title        TEXT NOT NULL,
+        status       TEXT DEFAULT 'pending',
+        priority     INTEGER DEFAULT 1,
+        created      TEXT NOT NULL,
+        completed    TEXT
+    );
+    """,
+    # 2 - every list is "pending, by priority". Done tasks are kept, so
+    # without this the query walks further through history every week.
+    """
+    CREATE INDEX IF NOT EXISTS idx_tasks_status
+        ON tasks(status, priority DESC, created);
+    """,
+]
+
+
 class TaskManager:
     def __init__(self):
         self.db = Db(config.data_dir / "tasks.db")
-        self.db.script(
-            """
-            CREATE TABLE IF NOT EXISTS tasks (
-                id           INTEGER PRIMARY KEY,
-                title        TEXT NOT NULL,
-                status       TEXT DEFAULT 'pending',
-                priority     INTEGER DEFAULT 1,
-                created      TEXT NOT NULL,
-                completed    TEXT
-            );
-            """
-        )
+        self.db.migrate(MIGRATIONS)
 
     def add(self, title: str, priority: int = 1) -> dict:
         title = title.strip()
@@ -38,14 +48,23 @@ class TaskManager:
         )
         return [dict(r) for r in rows]
 
-    def complete(self, task_id: int) -> None:
-        self.db.write(
-            "UPDATE tasks SET status = 'done', completed = ? WHERE id = ?",
-            (datetime.now().isoformat(), task_id),
+    def get(self, task_id: int) -> dict | None:
+        row = self.db.one(
+            "SELECT id, title, status, priority FROM tasks WHERE id = ?", (task_id,)
         )
+        return dict(row) if row else None
 
-    def delete(self, task_id: int) -> None:
-        self.db.write("DELETE FROM tasks WHERE id = ?", (task_id,))
+    def complete(self, task_id: int) -> bool:
+        """Mark a pending task done. False if there was nothing to mark.
 
-    def all_pending(self) -> list[dict]:
-        return self.list("pending")
+        These used to return nothing, so the engine reported "Task 99 marked
+        done" whether or not there was a task 99.
+        """
+        return self.db.change(
+            "UPDATE tasks SET status = 'done', completed = ? "
+            "WHERE id = ? AND status = 'pending'",
+            (datetime.now().isoformat(), task_id),
+        ) > 0
+
+    def delete(self, task_id: int) -> bool:
+        return self.db.change("DELETE FROM tasks WHERE id = ?", (task_id,)) > 0

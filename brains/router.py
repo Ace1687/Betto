@@ -88,6 +88,18 @@ _NOT_A_MEMORY_COMMAND = re.compile(
     r"\b(do|did|can|could|would|will) you (still |ever )?remember\b", re.I
 )
 
+# "Program" is software in "write a program" and a schedule in "make me a
+# revision program". The file rule and the code shortcut both keyed on the
+# bare word, so a request for a study plan was answered by the coding model
+# with a script saved to the Desktop. These are taken out of the text before
+# either rule looks at it.
+_NOT_SOFTWARE = re.compile(
+    r"\b(training|workout|exercise|fitness|gym|study|revision|diet|meal|"
+    r"reading|tv|radio|degree|university|school|loyalty|rehab|mentoring|"
+    r"running|weekly|daily)\s+program(me)?s?\b",
+    re.I,
+)
+
 # A file request that wants words rather than code.
 _WANTS_PROSE = re.compile(
     r"\b(note|notes|summary|summarise|summarize|outline|essay|letter|plan|checklist|markdown|readme|documentation|docs|report)\b",
@@ -120,7 +132,7 @@ def route(text: str) -> str:
 
 
 def _regex_intent(text: str) -> str | None:
-    lower = text.lower()
+    lower = _NOT_SOFTWARE.sub(" ", text.lower())
     for intent, patterns in _RULES:
         if intent == "memory" and _NOT_A_MEMORY_COMMAND.search(lower):
             # Unless it's the recall question, which is a command.
@@ -264,7 +276,8 @@ def classify(text: str) -> Decision:
     stripped = text.strip()
     if _GREETING.match(stripped):
         return Decision("chat", "quick", "regex")
-    if _STRONG_CODE.search(stripped) and not _NEEDS_WEB.search(stripped):
+    software = _NOT_SOFTWARE.sub(" ", stripped)
+    if _STRONG_CODE.search(software) and not _NEEDS_WEB.search(stripped):
         return Decision("chat", "code", "regex")
 
     if not config.use_llm_router:

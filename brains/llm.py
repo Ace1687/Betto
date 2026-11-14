@@ -7,9 +7,14 @@ honouring when it does.
 """
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from typing import Iterable, Iterator
 
 import requests
@@ -225,6 +230,56 @@ def resolve_model() -> str | None:
         # config silently picked the worst option and the app just felt broken.
         config.model = min(installed, key=_params)
     return config.model
+
+
+def _server_executable() -> str | None:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidate = Path(local) / "Programs" / "Ollama" / "ollama.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def start_server() -> bool:
+    """Launch `ollama serve` in the background. True if something was started.
+
+    What Betto.bat has always done before opening the window, moved in here
+    so it also happens when Betto is opened from a shortcut. Harmless if a
+    server is already running: the second one fails to bind the port and
+    exits.
+    """
+    executable = _server_executable()
+    if executable is None:
+        return False
+    flags = 0
+    if sys.platform == "win32":
+        # No console window, and not tied to ours: closing Betto should not
+        # take the server down mid-download for something else.
+        flags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
+    try:
+        subprocess.Popen(
+            [executable, "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+        )
+    except OSError:
+        return False
+    return True
+
+
+def wait_until_available(seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if is_available():
+            return True
+        time.sleep(0.4)
+    return False
 
 
 def is_available() -> bool:

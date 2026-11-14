@@ -17,6 +17,12 @@ from html import escape
 
 from ui.theme import FONT_MONO, TYPE
 
+# The font list carries double quotes around family names, and it is going
+# inside a double-quoted style attribute. Used as it was, the first quote
+# ended the attribute: inline code lost its font, its background and its
+# padding, and rendered as ordinary text.
+_MONO_ATTR = FONT_MONO.replace('"', "'")
+
 # A fence's first line is a language tag only if it looks like one. The old
 # test was "a single word with no spaces", which happily ate a line of real
 # code: a block opening with ```main() lost main() altogether.
@@ -41,7 +47,7 @@ def _inline(text: str, code_bg: str, link: str) -> str:
     text = re.sub(
         r"`([^`]+)`",
         lambda m: (
-            f'<code style="font-family:{FONT_MONO}; background:{code_bg}; '
+            f'<code style="font-family:{_MONO_ATTR}; background:{code_bg}; '
             f'padding:1px 4px; border-radius:3px;">{m.group(1)}</code>'
         ),
         text,
@@ -138,7 +144,7 @@ def to_html(raw: str, text_color: str, code_bg: str, border: str, link: str) -> 
             out.append(
                 f'<div style="background:{code_bg}; border:1px solid {border}; '
                 f'border-radius:8px; margin:7px 0;">'
-                f'<pre style="font-family:{FONT_MONO}; font-size:{TYPE["small"]}px; '
+                f'<pre style="font-family:{_MONO_ATTR}; font-size:{TYPE["small"]}px; '
                 f'margin:9px 11px; white-space:pre;">{body}</pre></div>'
             )
             continue

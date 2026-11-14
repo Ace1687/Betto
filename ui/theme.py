@@ -3,7 +3,14 @@
 One source of truth for colour, spacing, radius and type. Widgets never hold
 raw hex — they read from the active Palette so the dark theme stays in sync.
 
-Contrast: every foreground/background pair used for text meets WCAG AA (4.5:1).
+The brand colours are the logo's own: a pink that runs to coral. They are used
+at full strength for the emblem, the glow and anything decorative. Neither is
+dark enough to carry small white text (3.3:1 and 2.7:1), so filled controls in
+the light theme use a deepened pair - same hues, AA contrast.
+
+Contrast: every foreground/background pair used for text meets WCAG AA
+(4.5:1). That used to be a claim in this comment and nothing else, and three
+pairs quietly failed it. `tests/test_theme.py` now checks every one.
 """
 
 from dataclasses import dataclass
@@ -23,7 +30,11 @@ class Palette:
     primary_hover: str
     primary_press: str
     primary_soft: str  # gradient partner / tints
+    primary_tint: str  # a wash of the brand colour that text can sit on
     on_primary: str
+
+    accent_a: str      # filled controls: gradient start
+    accent_b: str      # filled controls: gradient end
 
     text: str
     text_muted: str
@@ -47,18 +58,21 @@ LIGHT = Palette(
     surface_alt="#FDEFF4",
     border="#F4DCE5",
     border_strong="#EBC3D3",
-    primary="#B3164F",        # 6.1:1 on white
-    primary_hover="#9C1345",
-    primary_press="#7F0F38",
+    primary="#C2185B",        # the logo's pink, deepened: 5.9:1 on white
+    primary_hover="#A8144F",
+    primary_press="#8E1043",
     primary_soft="#F48FB1",
+    primary_tint="#FBE3EC",
     on_primary="#FFFFFF",
+    accent_a="#D81B60",       # 5.0:1 under white text
+    accent_b="#CF3A4B",       # 4.8:1 under white text
     text="#2B1720",           # 14.8:1 on white
     text_muted="#6B5560",     # 5.9:1 on white
-    text_faint="#9B8792",
-    user_bubble_a="#E0518A",
+    text_faint="#7A6570",     # 4.8:1 on the sidebar fill; was 3.4:1
+    user_bubble_a="#D81B60",  # was #E0518A, 3.7:1 under white text
     user_bubble_b="#B3164F",
     on_user_bubble="#FFFFFF",
-    focus="#B3164F",
+    focus="#C2185B",
     danger="#C0362C",
     success="#2E7D52",
     shadow_alpha=28,
@@ -75,10 +89,13 @@ DARK = Palette(
     primary_hover="#FFB3D0",
     primary_press="#E880A8",
     primary_soft="#8E3A61",
+    primary_tint="#3A2030",
     on_primary="#2B1720",
+    accent_a="#F5508E",       # the logo colours themselves: on a dark
+    accent_b="#FF7178",       # ground they carry dark text at 5.2:1 and 6.3:1
     text="#F6E9EF",
     text_muted="#BCA5B2",
-    text_faint="#8E7885",
+    text_faint="#A08A97",     # 5.4:1 on a bubble; was 4.2:1
     user_bubble_a="#B3164F",
     user_bubble_b="#7F0F38",
     on_user_bubble="#FFFFFF",
@@ -89,6 +106,35 @@ DARK = Palette(
 )
 
 PALETTES = {"light": LIGHT, "dark": DARK}
+
+# The logo's gradient, top to bottom. Identical in both themes: it is the
+# brand, not a UI colour, so it does not adapt.
+BRAND_A = "#F5508E"
+BRAND_B = "#FF7178"
+# What the logo sits on when it needs a ground of its own (the app icon).
+BRAND_GROUND = "#FFFFFF"
+
+
+def luminance(colour: str) -> float:
+    """WCAG relative luminance of a #RRGGBB colour."""
+    colour = colour.lstrip("#")
+    channels = (int(colour[i : i + 2], 16) / 255 for i in (0, 2, 4))
+    r, g, b = (
+        c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        for c in channels
+    )
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(a: str, b: str) -> float:
+    """WCAG contrast ratio between two colours, 1.0 to 21.0."""
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def gradient(a: str, b: str) -> str:
+    """A diagonal two-stop gradient, in the form a Qt stylesheet takes."""
+    return f"qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {a}, stop:1 {b})"
 
 # 4px base scale
 SPACE = {"xs": 4, "sm": 8, "md": 12, "lg": 16, "xl": 24, "2xl": 32}
@@ -157,36 +203,40 @@ QWidget#header {{
     background: {translucent(p.surface, PANEL_ALPHA)};
     border-bottom: 1px solid {p.border};
 }}
-QLabel#wordmark {{
-    font-family: {FONT_DISPLAY};
-    font-size: {TYPE['display']}px;
-    font-weight: 600;
-    color: {p.primary};
-}}
 QLabel#tagline {{
+    color: {p.text_faint};
+    font-size: {TYPE['tiny']}px;
+    letter-spacing: 0.4px;
+}}
+QLabel#version {{
     color: {p.text_faint};
     font-size: {TYPE['tiny']}px;
 }}
 
 /* ── status pill ──────────────────────────────────────────────────── */
-QLabel#statusPill {{
+QPushButton#statusPill {{
     background: {p.surface_alt};
     color: {p.text_muted};
     border: 1px solid {p.border};
-    border-radius: {RADIUS['pill']}px;
+    border-radius: {RADIUS['md']}px;
     padding: 5px 13px;
     font-size: {TYPE['tiny']}px;
     font-weight: 600;
 }}
-QLabel#statusPill[state="thinking"] {{
-    background: {p.primary_soft};
-    color: {p.on_primary if p.name == 'light' else p.text};
-    border-color: {p.primary};
+/* White on the soft pink this used to be was 2.2:1. The tint carries the
+   brand colour as text instead, at 4.8:1. */
+QPushButton#statusPill[state="thinking"] {{
+    background: {p.primary_tint};
+    color: {p.primary};
+    border-color: {p.primary_soft};
 }}
-QLabel#statusPill[state="offline"] {{
+QPushButton#statusPill[state="offline"] {{
     background: {p.surface_alt};
     color: {p.danger};
     border-color: {p.danger};
+}}
+QPushButton#statusPill[state="offline"]:hover {{
+    background: {p.surface};
 }}
 
 /* ── sidebar ──────────────────────────────────────────────────────── */
@@ -227,7 +277,7 @@ QPushButton#msgAction:hover {{
 }}
 
 QPushButton#newChat {{
-    background: {p.primary};
+    background: {gradient(p.accent_a, p.accent_b)};
     color: {p.on_primary};
     border: none;
     border-radius: {RADIUS['sm']}px;
@@ -235,8 +285,8 @@ QPushButton#newChat {{
     font-size: {TYPE['small']}px;
     text-align: center;
 }}
-QPushButton#newChat:hover {{ background: {p.primary_hover}; }}
-QPushButton#newChat:pressed {{ background: {p.primary_press}; }}
+QPushButton#newChat:hover {{ background: {gradient(p.accent_b, p.accent_a)}; }}
+QPushButton#newChat:pressed {{ background: {p.accent_a}; }}
 
 QPushButton#scrollDown {{
     background: {p.surface};
@@ -253,6 +303,17 @@ QWidget#listCard {{
     border-radius: {RADIUS['md']}px;
 }}
 
+/* A delete that has been pressed once and is waiting to be confirmed. */
+QPushButton#confirm {{
+    background: {p.danger};
+    color: {p.surface};
+    border: none;
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: {TYPE['tiny']}px;
+    font-weight: 700;
+}}
+
 /* ── chat scroll area ─────────────────────────────────────────────── */
 QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
 
@@ -267,6 +328,8 @@ QScrollBar::handle:vertical {{
 QScrollBar::handle:vertical:hover {{ background: {p.primary_soft}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: none; }}
+/* The sidebar's own bar is narrower: it is there to be found, not noticed. */
+QScrollArea#sidebarScroll QScrollBar:vertical {{ width: 7px; margin: 4px 1px 4px 0; }}
 
 /* ── composer ─────────────────────────────────────────────────────── */
 QWidget#composerBar {{
@@ -289,7 +352,7 @@ QTextEdit#composer:focus {{
 
 /* ── buttons ──────────────────────────────────────────────────────── */
 QPushButton#send {{
-    background: {p.primary};
+    background: {gradient(p.accent_a, p.accent_b)};
     color: {p.on_primary};
     border: none;
     border-radius: {RADIUS['lg']}px;
@@ -297,8 +360,8 @@ QPushButton#send {{
     font-weight: 700;
     font-size: {TYPE['body']}px;
 }}
-QPushButton#send:hover {{ background: {p.primary_hover}; }}
-QPushButton#send:pressed {{ background: {p.primary_press}; }}
+QPushButton#send:hover {{ background: {gradient(p.accent_b, p.accent_a)}; }}
+QPushButton#send:pressed {{ background: {p.accent_a}; }}
 QPushButton#send:disabled {{
     background: {p.border_strong};
     color: {p.text_faint};
@@ -334,6 +397,10 @@ QPushButton#iconBtn:hover {{
 QPushButton:focus, QComboBox:focus {{
     border: 2px solid {p.focus};
 }}
+/* A click also focuses, and a mouse user does not need a ring left behind
+   on the pill they just pressed. Keyboard focus still shows on everything
+   else. */
+QPushButton#statusPill:focus {{ border: 1px solid {p.border_strong}; }}
 
 /* ── combo (model picker) ─────────────────────────────────────────── */
 QComboBox {{
@@ -423,20 +490,6 @@ QLabel#firstRunBlurb {{
     color: {p.text_muted};
     font-size: {TYPE['body']}px;
 }}
-QPushButton#exampleCard {{
-    background: {p.surface};
-    color: {p.text};
-    border: 1px solid {p.border_strong};
-    border-radius: {RADIUS['md']}px;
-    padding: 13px 15px;
-    font-size: {TYPE['small']}px;
-    text-align: left;
-}}
-QPushButton#exampleCard:hover {{
-    border-color: {p.primary};
-    background: {p.surface_alt};
-}}
-QPushButton#exampleCard:pressed {{ background: {p.surface_alt}; }}
 QLabel#timestamp {{
     color: {p.text_faint};
     font-size: {TYPE['tiny']}px;

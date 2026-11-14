@@ -12,6 +12,7 @@ is facts *he* asked her to remember; this is her own record of her own doing.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from config import config
 from db import Db
@@ -43,26 +44,64 @@ class Entry:
             return f"{delta.days}d ago"
         return self.when.strftime("%d %b")
 
+    @property
+    def missing(self) -> bool:
+        """The file this entry points at is no longer where it was put.
+
+        Betto records where she wrote something; she does not get told when
+        it is moved or deleted afterwards. Without this she would go on
+        stating a path as fact long after it stopped being true.
+        """
+        if not self.path:
+            return False
+        try:
+            return not Path(self.path).exists()
+        except OSError:
+            return False
+
     def line(self) -> str:
-        where = f" at {self.path}" if self.path else ""
-        return f"{self.ago}: {self.summary}{where}"
+        if not self.path:
+            return f"{self.ago}: {self.summary}"
+        if self.missing:
+            return (
+                f"{self.ago}: {self.summary} at {self.path} "
+                "(it has since been moved or deleted)"
+            )
+        return f"{self.ago}: {self.summary} at {self.path}"
+
+
+MIGRATIONS = [
+    # 1 - the original schema, tolerant of databases that predate versioning.
+    """
+    CREATE TABLE IF NOT EXISTS actions (
+        id       INTEGER PRIMARY KEY,
+        when_    TEXT NOT NULL,
+        kind     TEXT NOT NULL,
+        summary  TEXT NOT NULL,
+        path     TEXT DEFAULT ''
+    );
+    """,
+    # 2 - the first version indexed `id DESC`, which is the primary key and
+    # already indexed. Dropped, and replaced by the one the queries use.
+    """
+    DROP INDEX IF EXISTS idx_actions_when;
+    CREATE INDEX IF NOT EXISTS idx_actions_kind ON actions(kind, id DESC);
+    """,
+]
+
+
+def _entry(row) -> Entry:
+    try:
+        when = datetime.fromisoformat(row["when_"])
+    except (TypeError, ValueError):
+        when = datetime.now()
+    return Entry(row["id"], when, row["kind"], row["summary"], row["path"] or "")
 
 
 class Journal:
     def __init__(self):
         self.db = Db(config.data_dir / "journal.db")
-        self.db.script(
-            """
-            CREATE TABLE IF NOT EXISTS actions (
-                id       INTEGER PRIMARY KEY,
-                when_    TEXT NOT NULL,
-                kind     TEXT NOT NULL,
-                summary  TEXT NOT NULL,
-                path     TEXT DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_actions_when ON actions(id DESC);
-            """
-        )
+        self.db.migrate(MIGRATIONS)
 
     def record(self, kind: str, summary: str, path: str = "") -> int:
         return self.db.write(
@@ -80,16 +119,7 @@ class Journal:
             rows = self.db.query(
                 "SELECT * FROM actions ORDER BY id DESC LIMIT ?", (limit,)
             )
-        out = []
-        for row in rows:
-            try:
-                when = datetime.fromisoformat(row["when_"])
-            except ValueError:
-                when = datetime.now()
-            out.append(
-                Entry(row["id"], when, row["kind"], row["summary"], row["path"] or "")
-            )
-        return out
+        return [_entry(row) for row in rows]
 
     def search(self, query: str, limit: int = 8) -> list[Entry]:
         like = f"%{query}%"
@@ -98,16 +128,9 @@ class Journal:
             "ORDER BY id DESC LIMIT ?",
             (like, like, limit),
         )
-        return [
-            Entry(
-                r["id"],
-                datetime.fromisoformat(r["when_"]),
-                r["kind"],
-                r["summary"],
-                r["path"] or "",
-            )
-            for r in rows
-        ]
+        # Through the same constructor as recent(): this one parsed the
+        # timestamp unguarded, so one malformed row broke every search.
+        return [_entry(row) for row in rows]
 
     # How many entries go into the prompt. Small on purpose: this competes
     # with the conversation itself for a 4096-token window, and five lines is

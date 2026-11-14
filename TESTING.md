@@ -10,7 +10,7 @@ them never touches the real databases in `~/.betto`.
 
     python -m unittest discover -s tests -t .
 
-168 tests covering the engine (intents, history integrity, context budget,
+211 tests covering the engine (intents, history integrity, context budget,
 file writing), the router, the stores (including concurrent access from two
 threads), the Ollama transport, the Markdown renderer, the activity journal,
 the per-language coding packs, and `files.py` - which gets the most
@@ -25,6 +25,7 @@ a Qt platform that does not open a window:
     python tests/smoke_gui.py
     python tests/smoke_ui.py
     python tests/smoke_files.py
+    python tests/smoke_product.py
 
 `smoke_gui.py` covers the lifecycle: sending, stopping mid-reply, retry,
 switching and deleting conversations, orphaned widgets, and closing the window
@@ -34,6 +35,15 @@ with a turn in flight.
 file card, the sidebar list, the Save button, a refused `.bat`, and Stop
 leaving nothing behind. It stubs out the editor launch, so it never opens
 anything.
+
+`smoke_product.py` covers the 2.1.0 review: it clicks the Send button rather
+than calling the handler, toggles the theme twice inside one fade, fills the
+sidebar, takes Ollama away and brings it back, and checks that settings and
+the window size are remembered. One check per bug in `REVIEW.md`.
+
+`tests/test_product.py` is its unit-level counterpart, and also holds the
+contrast test: every text and background pair in both themes is checked
+against WCAG AA, so a colour change that breaks legibility fails the suite.
 
 `smoke_ui.py` covers the interface: the first-run screen, code blocks, hover
 footers, the sidebar animation and search, the scroll-to-latest button, both

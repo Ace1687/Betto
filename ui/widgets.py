@@ -9,9 +9,11 @@ from PyQt6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QIcon,
     QLinearGradient,
     QPainter,
     QPainterPath,
+    QPen,
 )
 from PyQt6.QtWidgets import (
     QGraphicsDropShadowEffect,
@@ -43,11 +45,76 @@ def _mono_metrics() -> QFontMetrics:
     return QFontMetrics(font)
 
 
-class CodeBlock(QWidget):
-    # Emitted with (code, language) when Save is pressed. The window does
-    # the writing; this widget knows nothing about the filesystem.
-    save_requested = pyqtSignal(str, str)
+def retain_when_hidden(widget) -> None:
+    """Keep a widget's space in the layout while it is hidden."""
+    policy = widget.sizePolicy()
+    policy.setRetainSizeWhenHidden(True)
+    widget.setSizePolicy(policy)
 
+
+class ConfirmButton(QPushButton):
+    """A delete button that has to be pressed twice.
+
+    Deleting a conversation or a memory cannot be undone, and the button for
+    it sits a few pixels from the thing you were trying to click. The first
+    press turns it into a red "Delete"; a second press within three seconds
+    does it. Anything else - waiting, moving on - puts it back.
+    """
+
+    confirmed = pyqtSignal()
+    ARMED_MS = 3000
+
+    def __init__(self, size: int = 24, parent=None):
+        super().__init__(parent)
+        self._size = size
+        self._icon = None
+        self._armed = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.disarm)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clicked.connect(self._pressed)
+        self.disarm()
+
+    def set_idle_icon(self, icon) -> None:
+        self._icon = icon
+        if not self._armed:
+            self.setIcon(icon)
+
+    @property
+    def armed(self) -> bool:
+        return self._armed
+
+    def _pressed(self) -> None:
+        if self._armed:
+            self.disarm()
+            self.confirmed.emit()
+            return
+        self._armed = True
+        self.setObjectName("confirm")
+        self.setIcon(QIcon())
+        self.setText("Delete")
+        self.setFixedSize(54, self._size)
+        self._restyle()
+        self._timer.start(self.ARMED_MS)
+
+    def disarm(self) -> None:
+        self._timer.stop()
+        self._armed = False
+        self.setObjectName("iconBtn")
+        self.setText("")
+        if self._icon is not None:
+            self.setIcon(self._icon)
+        self.setFixedSize(self._size, self._size)
+        self._restyle()
+
+    def _restyle(self) -> None:
+        # The object name drives the look, and Qt only re-reads it on polish.
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+
+class CodeBlock(QWidget):
     """A fenced code block: language, a copy button, and selectable text.
 
     Rendered as a widget rather than baked into the bubble's HTML so the code
@@ -55,6 +122,10 @@ class CodeBlock(QWidget):
     Python is the single most annoying thing about a chat UI that doesn't do
     this.
     """
+
+    # Emitted with (code, language) when Save is pressed. The window does
+    # the writing; this widget knows nothing about the filesystem.
+    save_requested = pyqtSignal(str, str)
 
     def __init__(self, code: str, language: str, palette: Palette, parent=None):
         super().__init__(parent)
@@ -147,9 +218,6 @@ class CodeBlock(QWidget):
 
 
 class ChatBubble(QWidget):
-    # Re-emitted from whichever code block was saved.
-    save_requested = pyqtSignal(str, str)
-
     """One message. Paints its own rounded background so user bubbles can
     carry a gradient, which a plain stylesheet can't do per-instance.
 
@@ -159,7 +227,17 @@ class ChatBubble(QWidget):
     every repaint.
     """
 
-    def __init__(self, text: str, role: str, palette: Palette, parent=None):
+    # Re-emitted from whichever code block was saved.
+    save_requested = pyqtSignal(str, str)
+
+    def __init__(
+        self,
+        text: str,
+        role: str,
+        palette: Palette,
+        parent=None,
+        created: datetime | None = None,
+    ):
         super().__init__(parent)
         self.role = role
         self.palette_ = palette
@@ -170,7 +248,10 @@ class ChatBubble(QWidget):
         self._segment_widgets: list[QWidget] = []
         self._last_inner = 0
         self._grow_only = False
-        self.created = datetime.now()
+        # When it was said, not when this widget was built. Reopening last
+        # week's conversation used to stamp every message with the time
+        # you reopened it.
+        self.created = created or datetime.now()
 
         if role == "system":
             # A note about the app, not something anyone said.
@@ -406,8 +487,10 @@ class MessageRow(QWidget):
         self.role = role
         self.source_label: QLabel | None = None
         self.copy_btn: QPushButton | None = None
+        self.regen_btn: QPushButton | None = None
         self.time_label: QLabel | None = None
         self._hover_widgets: list[QWidget] = []
+        self._can_retry = False
 
         column = QVBoxLayout()
         column.setContentsMargins(0, 0, 0, 0)
@@ -425,6 +508,7 @@ class MessageRow(QWidget):
             if role == "assistant":
                 self.source_label = QLabel("")
                 self.source_label.setObjectName("attribution")
+                retain_when_hidden(self.source_label)
                 self.source_label.hide()
                 footer.addWidget(self.source_label)
 
@@ -440,10 +524,13 @@ class MessageRow(QWidget):
                 self.regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 self.regen_btn.setToolTip("Answer again")
                 self.regen_btn.clicked.connect(lambda: self.regenerate.emit())
+                self.regen_btn.hide()
                 footer.addWidget(self.regen_btn)
-                self._hover_widgets += [self.copy_btn, self.regen_btn]
+                # Retry joins the hover set only on the one row it can act
+                # on - see set_can_retry.
+                self._hover_widgets += [self.copy_btn]
 
-            self.time_label = QLabel(bubble.created.strftime("%H:%M"))
+            self.time_label = QLabel(self._stamp(bubble.created))
             self.time_label.setObjectName("timestamp")
             self.time_label.setToolTip(bubble.created.strftime("%A %d %B, %H:%M:%S"))
             footer.addWidget(self.time_label)
@@ -452,7 +539,12 @@ class MessageRow(QWidget):
             if role == "assistant":
                 footer.addStretch(1)
 
+            # The footer keeps its height while hidden. Without that every
+            # row grew sixteen pixels as the pointer crossed it and shrank
+            # again as it left, so moving the mouse down a conversation
+            # made the whole transcript shuffle.
             for widget in self._hover_widgets:
+                retain_when_hidden(widget)
                 widget.hide()
             column.addLayout(footer)
 
@@ -482,6 +574,32 @@ class MessageRow(QWidget):
         for widget in self._hover_widgets:
             widget.hide()
         super().leaveEvent(event)
+
+    @staticmethod
+    def _stamp(when: datetime) -> str:
+        """A time for today's messages, a date as well for older ones."""
+        if when.date() == datetime.now().date():
+            return when.strftime("%H:%M")
+        return when.strftime("%d %b, %H:%M")
+
+    def set_can_retry(self, allowed: bool) -> None:
+        """Offer Retry on this row, or take it away.
+
+        Every reply used to carry a Retry, but there is only one thing it
+        can do: answer the *last* message again. On any earlier row it
+        silently regenerated something else, and on a built-in reply ("Added
+        task 4") it ran the command a second time.
+        """
+        if self.regen_btn is None or allowed == self._can_retry:
+            return
+        self._can_retry = allowed
+        if allowed:
+            self._hover_widgets.append(self.regen_btn)
+            self.regen_btn.setVisible(self.underMouse())
+        else:
+            if self.regen_btn in self._hover_widgets:
+                self._hover_widgets.remove(self.regen_btn)
+            self.regen_btn.hide()
 
     def set_source(self, name: str, local: bool = True, detail: str = "") -> None:
         """Name the brain that produced this reply, and why it was picked."""
@@ -598,6 +716,44 @@ class HoverCard(QWidget):
         self.active = False
         self._hover = False
 
+    # ── keyboard ─────────────────────────────────────────────────────────
+    #
+    # The clickable cards - a conversation, a suggestion, a file - only
+    # answered the mouse. They could not be reached with Tab or pressed with
+    # Enter, so the sidebar was unusable from the keyboard.
+
+    def make_pressable(self) -> None:
+        """Let this card take focus and be activated with Enter or Space."""
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def press(self) -> None:
+        """What a click, Enter or Space does. Overridden by pressable cards."""
+
+    def keyPressEvent(self, event):
+        if self.focusPolicy() != Qt.FocusPolicy.NoFocus and event.key() in (
+            Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space,
+        ):
+            self.press()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if (
+            self.focusPolicy() != Qt.FocusPolicy.NoFocus
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            self.press()
+        super().mousePressEvent(event)
+
+    def focusInEvent(self, event):
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self.update()
+        super().focusOutEvent(event)
+
     def enterEvent(self, event: QEvent) -> None:
         self._hover = True
         self.update()
@@ -626,7 +782,11 @@ class HoverCard(QWidget):
         tinted = QColor(fill)
         tinted.setAlpha(SURFACE_ALPHA)
         painter.fillPath(path, tinted)
-        painter.setPen(QColor(line))
+        if self.hasFocus():
+            # Keyboard focus must always be visible.
+            painter.setPen(QPen(QColor(self.palette_.focus), 2))
+        else:
+            painter.setPen(QColor(line))
         painter.drawPath(path)
         painter.end()
 
@@ -642,28 +802,34 @@ class ChatRow(HoverCard):
         self.chat_id = chat_id
         self.active = active
         self._title = title or "New chat"
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.make_pressable()
+        self.setAccessibleName(f"Open conversation: {self._title}")
 
         self.label = QLabel(self._title)
         self.label.setWordWrap(False)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setToolTip(self._title)
+        # The text is elided to fit, so its natural width must not count:
+        # otherwise a long title sets the row's minimum width and the row
+        # pushes out past the edge of the panel.
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.label.setMinimumWidth(0)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(10, 7, 6, 7)
         layout.setSpacing(SPACE["sm"])
         layout.addWidget(self.label, 1)
 
-        self.del_btn = QPushButton()
-        self.del_btn.setObjectName("iconBtn")
-        self.del_btn.setFixedSize(24, 24)
+        self.del_btn = ConfirmButton(24)
         self.del_btn.setToolTip("Delete conversation")
-        self.del_btn.setAccessibleName(f"Delete conversation {chat_id}")
-        self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.del_btn.clicked.connect(lambda: self.removed.emit(self.chat_id))
+        self.del_btn.setAccessibleName(f"Delete conversation: {self._title}")
+        self.del_btn.confirmed.connect(lambda: self.removed.emit(self.chat_id))
         layout.addWidget(self.del_btn, 0)
 
         self.apply_palette(palette)
+
+    def press(self) -> None:
+        self.opened.emit(self.chat_id)
 
     def apply_palette(self, p: Palette) -> None:
         self.palette_ = p
@@ -672,7 +838,7 @@ class ChatRow(HoverCard):
         self.label.setStyleSheet(
             f"color:{colour}; font-size:{TYPE['small']}px; font-weight:{weight};"
         )
-        self.del_btn.setIcon(icons.icon("trash", p.text_faint, 14))
+        self.del_btn.set_idle_icon(icons.icon("trash", p.text_faint, 14))
         self.update()
 
     def set_active(self, active: bool) -> None:
@@ -687,18 +853,14 @@ class ChatRow(HoverCard):
             return
         self._title = title
         self.label.setToolTip(title)
+        self.setAccessibleName(f"Open conversation: {title}")
         self._elide()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.opened.emit(self.chat_id)
-        super().mousePressEvent(event)
 
     def _elide(self) -> None:
         # Elide long titles rather than stretching the sidebar. Measured from
         # the stored title, never from the label's own (already elided) text.
         fm = self.label.fontMetrics()
-        avail = max(40, self.width() - 52)
+        avail = max(40, self.width() - self.del_btn.width() - 28)
         self.label.setText(
             fm.elidedText(self._title, Qt.TextElideMode.ElideRight, avail)
         )
@@ -746,13 +908,10 @@ class ListRow(HoverCard):
 
         layout.addWidget(self.label, 1)
 
-        self.del_btn = QPushButton()
-        self.del_btn.setObjectName("iconBtn")
-        self.del_btn.setFixedSize(26, 26)
+        self.del_btn = ConfirmButton(26)
         self.del_btn.setToolTip("Delete")
         self.del_btn.setAccessibleName(f"Delete {kind} {item_id}")
-        self.del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.del_btn.clicked.connect(lambda: self.removed.emit(self.item_id))
+        self.del_btn.confirmed.connect(lambda: self.removed.emit(self.item_id))
         layout.addWidget(self.del_btn, 0, Qt.AlignmentFlag.AlignTop)
 
         self.apply_palette(palette)
@@ -762,7 +921,7 @@ class ListRow(HoverCard):
         self.label.setStyleSheet(f"color: {p.text}; font-size: {TYPE['small']}px;")
         if self.done_btn is not None:
             self.done_btn.setIcon(icons.icon("check", p.success, 15))
-        self.del_btn.setIcon(icons.icon("trash", p.text_faint, 15))
+        self.del_btn.set_idle_icon(icons.icon("trash", p.text_faint, 15))
         self.update()
 
     def _colours(self):
@@ -785,9 +944,8 @@ class ExampleCard(HoverCard):
     def __init__(self, label: str, prompt: str, palette: Palette, parent=None):
         super().__init__(palette, parent)
         self.prompt = prompt
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setAccessibleName(label)
-        self.setToolTip(prompt)
+        self.make_pressable()
+        self.setAccessibleName(f"{label}: {prompt}")
 
         column = QVBoxLayout(self)
         column.setContentsMargins(15, 12, 15, 13)
@@ -797,6 +955,9 @@ class ExampleCard(HoverCard):
         self.prompt_label.setWordWrap(True)
         column.addWidget(self.label)
         column.addWidget(self.prompt_label)
+        # Cards in a row share a height; keep the text together at the top
+        # rather than letting the taller neighbour spread it out.
+        column.addStretch(1)
 
         self.apply_palette(palette)
 
@@ -817,10 +978,8 @@ class ExampleCard(HoverCard):
             return p.surface_alt, p.primary
         return p.surface, p.border_strong
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.chosen.emit(self.prompt)
-        super().mousePressEvent(event)
+    def press(self) -> None:
+        self.chosen.emit(self.prompt)
 
 
 class FileCard(HoverCard):
@@ -911,7 +1070,8 @@ class FileRow(HoverCard):
     def __init__(self, written, palette: Palette, parent=None):
         super().__init__(palette, parent)
         self.written = written
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.make_pressable()
+        self.setAccessibleName(f"Open file {written.name}")
         self._name = written.name
 
         row = QHBoxLayout(self)
@@ -923,6 +1083,8 @@ class FileRow(HoverCard):
         self.label = QLabel(self._name)
         self.label.setTextFormat(Qt.TextFormat.PlainText)
         self.label.setToolTip(str(written.path))
+        self.label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.label.setMinimumWidth(0)
         row.addWidget(self.label, 1)
 
         self.apply_palette(palette)
@@ -939,10 +1101,8 @@ class FileRow(HoverCard):
             return p.surface, p.primary_soft
         return p.surface, p.border
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.open_requested.emit(self.written)
-        super().mousePressEvent(event)
+    def press(self) -> None:
+        self.open_requested.emit(self.written)
 
     def resizeEvent(self, event):
         fm = self.label.fontMetrics()

@@ -6,10 +6,12 @@ front-ends behave identically.
 
 import sys
 
+import applog
 import files
+import settings
 from brains import llm
 from brains.engine import Engine
-from config import config
+from config import VERSION, config
 from ui import cli
 import tools.registry  # noqa: F401 — side-effect: registers built-in tools
 from tools.registry import get as get_tool
@@ -155,6 +157,7 @@ def handle_slash(text: str) -> bool:
         name = text[7:].strip()
         if name.lower() in ("auto", "-"):
             config.auto_model = True
+            settings.save()
             cli.print_info("Auto: Betto picks a model per message.")
             return True
         # Validate against what's installed. Setting an uninstalled name used
@@ -167,6 +170,7 @@ def handle_slash(text: str) -> bool:
             return True
         config.model = name
         config.auto_model = False
+        settings.save()
         cli.print_info(f"Model pinned to {config.model}")
         return True
 
@@ -211,6 +215,10 @@ def answer(text: str) -> None:
 
 
 def run():
+    applog.setup()
+    # The same saved choices as the window: a model pinned there is pinned
+    # here too.
+    settings.load()
     if llm.is_available():
         requested = config.model
         resolved = llm.resolve_model()
@@ -220,7 +228,7 @@ def run():
         cli.print_error(f"Ollama unreachable at {config.ollama_url} — start `ollama serve`.")
 
     mode = "auto" if config.auto_model else config.model
-    cli.print_info(f"Betto v2  |  model: {mode}  |  /help for commands")
+    cli.print_info(f"Betto {VERSION}  |  model: {mode}  |  /help for commands")
 
     while True:
         try:

@@ -10,23 +10,35 @@ Design notes:
   · Colour, spacing and type come from ui.theme — no raw hex in here.
 """
 
+import logging
 import sys
 import threading
+import time
+from datetime import datetime
 
 from PyQt6.QtCore import (
     QObject,
+    QRect,
+    QSize,
     Qt,
     QThread,
     QTimer,
     pyqtProperty,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QKeySequence, QPainter, QShortcut, QTextOption
+from PyQt6.QtGui import (
+    QColor,
+    QGuiApplication,
+    QKeySequence,
+    QPainter,
+    QShortcut,
+    QTextOption,
+)
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
-    QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -38,12 +50,14 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+import applog
 import files
+import settings
 from brains import llm
 from brains.engine import Engine
-from config import config
+from config import VERSION, config
 from memory.chats import ChatStore
-from ui import glow, icons, motion
+from ui import brand, glow, icons, motion
 from ui.theme import DURATION, PALETTES, SIDEBAR_WIDTH, SPACE, stylesheet
 from ui.widgets import (
     ChatBubble,
@@ -56,23 +70,35 @@ from ui.widgets import (
     TypingIndicator,
 )
 
+log = logging.getLogger("betto.ui")
+
 AUTO_LABEL = "Auto"
+
+# How often to look for Ollama again while it is unreachable.
+OFFLINE_RETRY_MS = 6000
 
 # Shown on an empty conversation instead of a wall of instructions. Each one
 # is a real thing Betto does, in the phrasing it actually handles, so the
 # first message someone sends is one that works.
+#
+# Two of the three used to be the same request - a Python script that renames
+# files - under different labels. There is one per capability now.
 EXAMPLES = [
     (
         "Explain something",
         "explain how a servo motor works",
     ),
     (
-        "Write code",
-        "write a python script that renames every file in a folder",
+        "Write code to a file",
+        "write a python script that renames every photo in a folder",
     ),
     (
-        "Make a file",
-        "write a python script that renames every photo in a folder",
+        "Make a note",
+        "write me a note about how to revise for a biology exam",
+    ),
+    (
+        "Keep track",
+        "add task finish the maths revision",
     ),
 ]
 
@@ -122,8 +148,15 @@ class BackendProbe(QObject):
 
     done = pyqtSignal(bool, list, str)  # available, models, resolved
 
+    def __init__(self, start_server: bool = False):
+        super().__init__()
+        self._start_server = start_server
+
     def run(self) -> None:
         available = llm.is_available()
+        if not available and self._start_server and llm.start_server():
+            # A cold `ollama serve` takes a few seconds to answer.
+            available = llm.wait_until_available(10.0)
         models = llm.list_models(refresh=True) if available else []
         resolved = llm.resolve_model() or "" if available else ""
         self.done.emit(available, models, resolved)
@@ -191,7 +224,24 @@ class ChatWorker(QObject):
         self.finished.emit()
 
 
+class SidePanel(QWidget):
+    """The side panel, at a width of its own choosing.
+
+    Its lists live in a scroll area now, and a scroll area's preferred width
+    is small and unrelated to its contents - so left to the layout the panel
+    came out about 165px wide and cut every row off. The width is a design
+    decision, so it says so.
+    """
+
+    def sizeHint(self) -> QSize:
+        return QSize(SIDEBAR_WIDTH, super().sizeHint().height())
+
+
 class BettoWindow(QWidget):
+    # An error nobody caught, from any thread. A signal so it always arrives
+    # on the UI thread, whichever one it was raised on.
+    uncaught = pyqtSignal(str)
+
     def __init__(self):
         super().__init__()
         self.engine = Engine()
@@ -213,6 +263,15 @@ class BettoWindow(QWidget):
         self._first_run = None
         self._chat_filter = ""
         self._sidebar_anim = None
+        self._probe = None
+        self._probe_thread = None
+        self._backend_ok: bool | None = None  # None until the first probe
+        self._offline_told = False
+        self._retry_row = None
+        self._last_error_at = 0.0
+        self._examples: list = []
+        self._example_grid = None
+        self._example_columns = 0
         self._glow = glow.Glow()
         # Rises while she is working, settles when she stops. One
         # animation, not a loop: a continuous pulse would repaint the whole
@@ -229,17 +288,26 @@ class BettoWindow(QWidget):
 
         self.setObjectName("root")
         self.setWindowTitle("Betto")
+        self.setWindowIcon(brand.app_icon())
         self.resize(1080, 740)
         self.setMinimumSize(560, 480)
 
+        self._offline_timer = QTimer(self)
+        self._offline_timer.setInterval(OFFLINE_RETRY_MS)
+        self._offline_timer.timeout.connect(self.check_backend)
+
         self._build()
         self._shortcuts()
-        self.apply_theme(config.theme)
+        self.apply_theme(config.theme, save=False)
+        self._restore_window()
+
+        self.uncaught.connect(self._on_uncaught)
+        applog.on_error(self.uncaught.emit)
 
         self.show_first_run()
         self.refresh_sidebar()
         self.refresh_chats()
-        QTimer.singleShot(150, self.check_backend)
+        QTimer.singleShot(150, lambda: self.check_backend(first=True))
 
     # ── construction ─────────────────────────────────────────────────────
 
@@ -265,7 +333,7 @@ class BettoWindow(QWidget):
     def _build_header(self) -> QWidget:
         header = QWidget()
         header.setObjectName("header")
-        header.setFixedHeight(76)
+        header.setFixedHeight(68)
 
         lay = QHBoxLayout(header)
         lay.setContentsMargins(SPACE["xl"], SPACE["md"], SPACE["xl"], SPACE["md"])
@@ -280,22 +348,21 @@ class BettoWindow(QWidget):
         self.sidebar_btn.clicked.connect(self.toggle_sidebar)
         lay.addWidget(self.sidebar_btn)
 
-        brand = QVBoxLayout()
-        brand.setSpacing(0)
-        self.wordmark = QLabel("Betto")
-        self.wordmark.setObjectName("wordmark")
-        self.tagline = QLabel("local assistant")
-        self.tagline.setObjectName("tagline")
-        brand.addWidget(self.wordmark)
-        brand.addWidget(self.tagline)
-        lay.addLayout(brand)
+        # The logo itself: the mark and the name, in the logo's gradient.
+        self.wordmark = brand.Wordmark()
+        lay.addWidget(self.wordmark)
 
         lay.addStretch(1)
 
-        self.status = QLabel("Ready")
+        # A button, not a label: when Ollama is unreachable this is the
+        # thing to press. It used to be a dead end that told you to restart.
+        self.status = QPushButton("Ready")
         self.status.setObjectName("statusPill")
         self.status.setProperty("state", "idle")
         self.status.setAccessibleName("Assistant status")
+        self.status.setToolTip("Check the connection to Ollama again")
+        self.status.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status.clicked.connect(lambda: self.check_backend())
         lay.addWidget(self.status)
 
         self.model_box = QComboBox()
@@ -314,20 +381,34 @@ class BettoWindow(QWidget):
         self.theme_btn.clicked.connect(self.toggle_theme)
         lay.addWidget(self.theme_btn)
 
+        self.save_btn = QPushButton()
+        self.save_btn.setObjectName("iconBtn")
+        self.save_btn.setFixedSize(34, 34)
+        self.save_btn.setToolTip("Save this conversation as a note  (Ctrl+S)")
+        self.save_btn.setAccessibleName("Save conversation as a note")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.clicked.connect(lambda: self.save_chat())
+        lay.addWidget(self.save_btn)
+
+        # This said "Clear conversation" and showed a bin, but nothing is
+        # cleared: the conversation stays in the list and a new one starts.
         self.clear_btn = QPushButton()
         self.clear_btn.setObjectName("iconBtn")
         self.clear_btn.setFixedSize(34, 34)
-        self.clear_btn.setToolTip("Clear conversation  (Ctrl+L)")
-        self.clear_btn.setAccessibleName("Clear conversation")
+        self.clear_btn.setToolTip("New conversation  (Ctrl+N)")
+        self.clear_btn.setAccessibleName("New conversation")
         self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.clear_btn.clicked.connect(self.clear_chat)
+        self.clear_btn.clicked.connect(lambda: self.new_chat())
         lay.addWidget(self.clear_btn)
 
         return header
 
     def _build_sidebar(self) -> QWidget:
-        self.sidebar = QWidget()
+        self.sidebar = SidePanel()
         self.sidebar.setObjectName("sidebar")
+        # A plain QWidget paints a stylesheet background on its own; a
+        # subclass needs to be told to.
+        self.sidebar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         # A fixed width can't be animated to zero; a maximum width can.
         self.sidebar.setMinimumWidth(0)
         self.sidebar.setMaximumWidth(SIDEBAR_WIDTH)
@@ -335,19 +416,39 @@ class BettoWindow(QWidget):
             QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
         )
 
-        outer = QVBoxLayout(self.sidebar)
-        outer.setContentsMargins(SPACE["lg"], SPACE["lg"], SPACE["lg"], SPACE["lg"])
-        outer.setSpacing(SPACE["md"])
+        frame = QVBoxLayout(self.sidebar)
+        frame.setContentsMargins(0, SPACE["lg"], 0, SPACE["md"])
+        frame.setSpacing(SPACE["md"])
 
+        top = QVBoxLayout()
+        top.setContentsMargins(SPACE["lg"], 0, SPACE["lg"], 0)
         self.new_chat_btn = QPushButton("  New chat")
         self.new_chat_btn.setObjectName("newChat")
         self.new_chat_btn.setFixedHeight(38)
         self.new_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.new_chat_btn.setToolTip("Start a new conversation  (Ctrl+N)")
-        self.new_chat_btn.clicked.connect(self.new_chat)
-        outer.addWidget(self.new_chat_btn)
+        self.new_chat_btn.clicked.connect(lambda: self.new_chat())
+        top.addWidget(self.new_chat_btn)
+        frame.addLayout(top)
 
-        self.chat_heading = self._heading("CHATS", "memory")
+        # Everything below the button scrolls. The lists used to sit straight
+        # in the panel, so its height was the sum of every row: a dozen
+        # conversations and a few tasks set the *window's* minimum height
+        # to nearly 1800 pixels, taller than the screen it was on.
+        self.sidebar_scroll = QScrollArea()
+        self.sidebar_scroll.setObjectName("sidebarScroll")
+        self.sidebar_scroll.setWidgetResizable(True)
+        self.sidebar_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        lists = QWidget()
+        outer = QVBoxLayout(lists)
+        outer.setContentsMargins(SPACE["lg"], 0, SPACE["lg"], SPACE["sm"])
+        outer.setSpacing(SPACE["md"])
+        self.sidebar_scroll.setWidget(lists)
+        frame.addWidget(self.sidebar_scroll, 1)
+
+        self.chat_heading = self._heading("CHATS", "chat")
         outer.addLayout(self.chat_heading)
 
         self.search = QLineEdit()
@@ -388,6 +489,13 @@ class BettoWindow(QWidget):
 
         outer.addStretch(1)
 
+        self.version_label = QLabel(f"Betto {VERSION}  \u00b7  runs on this machine")
+        self.version_label.setObjectName("version")
+        self.version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.version_label.setToolTip(
+            f"Data: {config.data_dir}\nLog: {applog.log_path()}"
+        )
+        frame.addWidget(self.version_label)
 
         return self.sidebar
 
@@ -417,7 +525,9 @@ class BettoWindow(QWidget):
         self.transcript_layout.setContentsMargins(
             SPACE["xl"], SPACE["xl"], SPACE["xl"], SPACE["xl"]
         )
-        self.transcript_layout.setSpacing(SPACE["md"])
+        # Each row now keeps room for its hover footer, so the gap between
+        # rows comes from that rather than from the layout.
+        self.transcript_layout.setSpacing(SPACE["xs"])
         self.transcript_layout.addStretch(1)
 
         self.typing = TypingIndicator(self.palette_)
@@ -463,6 +573,7 @@ class BettoWindow(QWidget):
         self.composer.setAccessibleName("Message input")
         self.composer.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.composer.setFixedHeight(52)
+        self.composer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.composer.textChanged.connect(self._autosize_composer)
         self.composer.installEventFilter(self)
         lay.addWidget(self.composer, 1)
@@ -484,7 +595,12 @@ class BettoWindow(QWidget):
         self.send_btn.setMinimumWidth(104)
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.setAccessibleName("Send message")
-        self.send_btn.clicked.connect(self.on_send)
+        self.send_btn.setToolTip("Send  (Enter)")
+        # Through a lambda, deliberately. `clicked` carries a `checked`
+        # argument, and connected directly it arrived as on_send(False):
+        # the text became False, the empty-message check returned, and the
+        # Send button did nothing at all. Only Enter worked.
+        self.send_btn.clicked.connect(lambda: self.on_send())
         lay.addWidget(self.send_btn)
 
         return bar
@@ -493,6 +609,7 @@ class BettoWindow(QWidget):
         QShortcut(QKeySequence("Ctrl+N"), self, self.new_chat)
         QShortcut(QKeySequence("Ctrl+R"), self, self.regenerate)
         QShortcut(QKeySequence("Ctrl+L"), self, self.clear_chat)
+        QShortcut(QKeySequence("Ctrl+S"), self, self.save_chat)
         QShortcut(QKeySequence("Ctrl+D"), self, self.toggle_theme)
         QShortcut(QKeySequence("Ctrl+B"), self, self.toggle_sidebar)
         QShortcut(QKeySequence("Ctrl+K"), self, lambda: self.composer.setFocus())
@@ -500,8 +617,12 @@ class BettoWindow(QWidget):
 
     # ── theming ──────────────────────────────────────────────────────────
 
-    def apply_theme(self, name: str) -> None:
+    def apply_theme(self, name: str, save: bool = True) -> None:
+        if name not in PALETTES:
+            name = "light"
         config.theme = name
+        if save:
+            settings.save()
         self.palette_ = PALETTES[name]
         p = self.palette_
 
@@ -509,12 +630,14 @@ class BettoWindow(QWidget):
         self.setStyleSheet(stylesheet(p))
 
         self.sidebar_btn.setIcon(icons.icon("sidebar", p.text_muted, 19))
-        self.new_chat_btn.setIcon(icons.icon("send", p.on_primary, 14))
+        self.new_chat_btn.setIcon(icons.icon("plus", p.on_primary, 15))
         self.theme_btn.setIcon(
             icons.icon("sun" if name == "dark" else "moon", p.text_muted, 19)
         )
-        self.clear_btn.setIcon(icons.icon("clear", p.text_muted, 19))
+        self.clear_btn.setIcon(icons.icon("plus", p.text_muted, 19))
+        self.save_btn.setIcon(icons.icon("save", p.text_muted, 19))
         self.send_btn.setIcon(icons.icon("send", p.on_primary, 17))
+        self.stop_btn.setIcon(icons.icon("stop", p.danger, 15))
 
         for row in (self.chat_heading, self.task_heading, self.mem_heading,
                     self.file_heading):
@@ -522,11 +645,13 @@ class BettoWindow(QWidget):
                 icons.icon(row._icon_name, p.text_muted, 16).pixmap(16, 16)
             )
 
-        self._neon(self.send_btn, p.primary, 26)
-        self._neon(self.new_chat_btn, p.primary, 20)
+        self._neon(self.send_btn, p.accent_a, 26)
+        self._neon(self.new_chat_btn, p.accent_a, 20)
         self.typing.apply_palette(p)
         for row in self._chat_rows.values():
             row.apply_palette(p)
+        for card in self._examples:
+            card.apply_palette(p)
         available = self._available_width()
         for i in range(self.transcript_layout.count()):
             item = self.transcript_layout.itemAt(i).widget()
@@ -569,6 +694,8 @@ class BettoWindow(QWidget):
         shown = self.sidebar.maximumWidth() > 0
         self.sidebar.setVisible(True)
         target = 0 if shown else SIDEBAR_WIDTH
+        config.sidebar_open = not shown
+        settings.save()
         self._sidebar_anim = motion.animate(
             self.sidebar,
             b"maximumWidth",
@@ -593,19 +720,54 @@ class BettoWindow(QWidget):
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
 
-    def check_backend(self) -> None:
+    def set_idle(self) -> None:
+        """Whatever the pill should say when nothing is happening.
+
+        One place, because "Ready" is not always true: with Ollama down the
+        resting state is the offline one. Several paths used to finish by
+        setting "Ready" unconditionally and so hid the fact.
+        """
+        if self._backend_ok is False:
+            self.set_status("Ollama offline \u00b7 retry", "offline")
+        else:
+            self.set_status("Ready", "idle")
+
+    def flash_status(self, text: str, state: str = "idle", ms: int = 2500) -> None:
+        """Show a passing note in the pill, then go back to the resting state.
+
+        Only goes back if nothing else has started meanwhile. The old timer
+        fired regardless, so opening a file and then sending a message
+        within two seconds flipped the pill to "Ready" mid-reply.
+        """
+        self.set_status(text, state)
+
+        def settle():
+            if not self._closing and self.thread is None and self.status.text() == text:
+                self.set_idle()
+
+        QTimer.singleShot(ms, settle)
+
+    def check_backend(self, first: bool = False) -> None:
         """Probe Ollama on a worker thread; the UI stays live meanwhile."""
+        if self._closing or self._probe_thread is not None:
+            return  # closing, or one is already in flight
         self._requested_model = config.model
-        self.set_status("Connecting", "thinking")
+        if self._backend_ok is None:
+            self.set_status("Connecting", "thinking")
         self._probe_thread = QThread()
         keep_alive(self._probe_thread)
-        self._probe = BackendProbe()
+        # Only the first probe may start the server. The periodic ones just
+        # look, or a server that will not stay up would be relaunched every
+        # few seconds for as long as the window was open.
+        self._probe = BackendProbe(start_server=first and config.start_ollama)
         self._probe.moveToThread(self._probe_thread)
         self._probe_thread.started.connect(self._probe.run)
         self._probe.done.connect(self.on_backend_checked)
         self._probe_thread.start()
 
     def on_backend_checked(self, available: bool, models: list, resolved: str) -> None:
+        if self._closing or self._probe_thread is None:
+            return
         # Delete the worker as well as the thread. Leaving it attached to a
         # deleted QThread is a QObject with no event loop behind it.
         self._probe_thread.finished.connect(self._probe.deleteLater)
@@ -622,31 +784,49 @@ class BettoWindow(QWidget):
         self._probe = None
         self._probe_thread = None
 
-        self.model_box.blockSignals(True)
-        self.model_box.clear()
-        if available:
-            self.model_box.addItem(AUTO_LABEL)
-            self.model_box.addItems(models or [config.model])
-            self.model_box.setCurrentText(
-                AUTO_LABEL if config.auto_model else config.model
-            )
-        else:
-            self.model_box.addItem(config.model)
-        self.model_box.blockSignals(False)
+        was_ok = self._backend_ok
+        self._backend_ok = available
+
+        if available or was_ok is None:
+            self.model_box.blockSignals(True)
+            self.model_box.clear()
+            if available:
+                self.model_box.addItem(AUTO_LABEL)
+                self.model_box.addItems(models or [config.model])
+                self.model_box.setCurrentText(
+                    AUTO_LABEL if config.auto_model else config.model
+                )
+            else:
+                self.model_box.addItem(config.model)
+            self.model_box.blockSignals(False)
 
         if available:
-            self.set_status("Ready", "idle")
+            self._offline_timer.stop()
+            if self.thread is None:
+                self.set_idle()
+            if was_ok is False:
+                self.add_message("Ollama is back. Carry on.", "system")
+                self._offline_told = False
             if resolved and resolved != self._requested_model:
                 self.add_message(
                     f"“{self._requested_model}” isn't installed — using {resolved} "
                     "instead. Pick another from the model menu any time.",
                     "system",
                 )
-        else:
-            self.set_status("Ollama offline", "offline")
+            return
+
+        # Unreachable. Say so once, then keep looking quietly: this used to
+        # end with "then reopen Betto", and nothing in the window ever
+        # checked again.
+        if self.thread is None:
+            self.set_idle()
+        self._offline_timer.start()
+        if not self._offline_told:
+            self._offline_told = True
             self.add_message(
-                f"Can't reach Ollama at {config.ollama_url}. "
-                "Start it with `ollama serve`, then reopen Betto.",
+                f"Can't reach Ollama at {config.ollama_url}. Start it with "
+                "`ollama serve` and I'll pick it up on my own - or press the "
+                "status button to check now.",
                 "system",
             )
 
@@ -658,13 +838,20 @@ class BettoWindow(QWidget):
         else:
             config.auto_model = False
             config.model = name
+        settings.save()
 
     # ── messages ─────────────────────────────────────────────────────────
 
-    def add_message(self, text: str, role: str, animate: bool = True) -> ChatBubble:
+    def add_message(
+        self,
+        text: str,
+        role: str,
+        animate: bool = True,
+        created: datetime | None = None,
+    ) -> ChatBubble:
         if role != "system":
             self.hide_first_run()
-        bubble = ChatBubble(text, role, self.palette_)
+        bubble = ChatBubble(text, role, self.palette_, created=created)
         row = MessageRow(bubble, role)
         bubble.row = row
         row.regenerate.connect(self.regenerate)
@@ -676,8 +863,20 @@ class BettoWindow(QWidget):
             # Fade, not slide: a slide would fight the scroll that is
             # happening at the same moment.
             motion.fade_in(row, DURATION["fast"])
-        QTimer.singleShot(10, self.scroll_to_bottom)
+            QTimer.singleShot(10, self.scroll_to_bottom)
         return bubble
+
+    def _offer_retry(self, row) -> None:
+        """Make `row` the one reply that carries Retry, or none if None."""
+        previous = self._retry_row
+        if previous is not None and previous is not row:
+            try:
+                previous.set_can_retry(False)
+            except RuntimeError:
+                pass  # that row has been deleted
+        self._retry_row = row
+        if row is not None:
+            row.set_can_retry(True)
 
     # ── empty conversation ───────────────────────────────────────────────
 
@@ -694,10 +893,13 @@ class BettoWindow(QWidget):
         panel = QWidget()
         # Cap the measure. Left to itself this ran the full width of the
         # window, which put the blurb on one 140-character line.
-        panel.setMaximumWidth(620)
+        panel.setMaximumWidth(660)
         column = QVBoxLayout(panel)
-        column.setContentsMargins(0, SPACE["2xl"], 0, SPACE["md"])
+        column.setContentsMargins(0, SPACE["xl"], 0, SPACE["md"])
         column.setSpacing(SPACE["sm"])
+
+        column.addWidget(brand.Emblem(64))
+        column.addSpacing(SPACE["sm"])
 
         title = QLabel("What are we working on?")
         title.setObjectName("firstRunTitle")
@@ -712,10 +914,16 @@ class BettoWindow(QWidget):
         column.addWidget(blurb)
         column.addSpacing(SPACE["sm"])
 
+        self._examples = []
+        self._example_grid = QGridLayout()
+        self._example_grid.setSpacing(SPACE["sm"])
+        self._example_columns = 0
         for label, prompt in EXAMPLES:
             card = ExampleCard(label, prompt, self.palette_)
             card.chosen.connect(self.on_send)
-            column.addWidget(card)
+            self._examples.append(card)
+        column.addLayout(self._example_grid)
+        self._arrange_examples()
 
         hint = QLabel("Enter to send \u00b7 Shift+Enter for a new line")
         hint.setObjectName("emptyHint")
@@ -726,10 +934,25 @@ class BettoWindow(QWidget):
         self.transcript_layout.insertWidget(0, panel)
         motion.fade_in(panel, DURATION["slow"])
 
+    def _arrange_examples(self) -> None:
+        """Two columns of suggestions when there is room, one when not."""
+        if self._example_grid is None or not self._examples:
+            return
+        columns = 2 if self._available_width() >= 520 else 1
+        if columns == self._example_columns:
+            return
+        self._example_columns = columns
+        for card in self._examples:
+            self._example_grid.removeWidget(card)
+        for index, card in enumerate(self._examples):
+            self._example_grid.addWidget(card, index // columns, index % columns)
+
     def hide_first_run(self) -> None:
         if self._first_run is None:
             return
         panel, self._first_run = self._first_run, None
+        self._examples = []
+        self._example_grid = None
         self.transcript_layout.removeWidget(panel)
         discard(panel)
 
@@ -744,6 +967,7 @@ class BettoWindow(QWidget):
             row = self.transcript_layout.itemAt(i).widget()
             if isinstance(row, (MessageRow, FileCard)):
                 row.fit_to(available)
+        self._arrange_examples()
 
     # ── the lit background ───────────────────────────────────────────────
 
@@ -819,10 +1043,14 @@ class BettoWindow(QWidget):
         self.hide_first_run()
         for i in reversed(range(self.transcript_layout.count())):
             w = self.transcript_layout.itemAt(i).widget()
-            if isinstance(w, MessageRow):
+            # File cards too. Only message rows were removed, so the card
+            # for a script written in one conversation stayed on screen
+            # at the top of the next.
+            if isinstance(w, (MessageRow, FileCard)):
                 discard(w)
         # The bubble being streamed into was one of those rows.
         self.active_bubble = None
+        self._retry_row = None
 
     def clear_chat(self) -> None:
         """Start a fresh conversation, keeping the old one in history."""
@@ -859,10 +1087,29 @@ class BettoWindow(QWidget):
         self.clear_transcript()
 
         rows = self.chats.messages(conversation_id)
+        last_reply = None
         for m in rows:
-            bubble = self.add_message(m["content"], m["role"])
-            if m["role"] == "assistant" and m.get("model"):
-                bubble.row.set_source(m["model"], local=True)
+            try:
+                created = datetime.fromisoformat(m["created"])
+            except (TypeError, ValueError):
+                created = None
+            # No fade: a long conversation would start one animation per
+            # message, all at once.
+            bubble = self.add_message(
+                m["content"], m["role"], animate=False, created=created
+            )
+            if m["role"] == "assistant":
+                last_reply = None
+                if m.get("model"):
+                    bubble.row.set_source(m["model"], local=True)
+                    last_reply = bubble.row
+                else:
+                    bubble.row.set_source("built-in", local=True)
+            elif m["role"] == "user":
+                last_reply = None
+        # Retry belongs to a model's reply to the last message, and to
+        # nothing else.
+        self._offer_retry(last_reply)
         # Rebuild the model's own view of the conversation too. The engine
         # trims to the context window per turn, so handing it the whole
         # conversation is safe - appending it here was not.
@@ -879,7 +1126,13 @@ class BettoWindow(QWidget):
         # new_chat() bailed out because a turn was running, and the reply
         # was then written against a dangling id and vanished.
         if self.thread is not None and conversation_id == self.conversation_id:
-            self.set_status("Finish first", "offline")
+            self.set_status("Stop the reply first", "offline")
+            QTimer.singleShot(
+                2000,
+                lambda: self.thread is not None
+                and not self._closing
+                and self.set_status("Replying", "thinking"),
+            )
             return
         self.chats.delete(conversation_id)
         if conversation_id == self.conversation_id:
@@ -891,6 +1144,11 @@ class BettoWindow(QWidget):
         """Drop the last reply and ask again."""
         if self.thread is not None or not self.last_prompt:
             return
+        if self._retry_row is None:
+            # Nothing a model wrote to answer again. The last turn was a
+            # built-in one - a task added, a fact stored - and repeating
+            # it would do the thing twice.
+            return
         self.chats.drop_last_assistant(self.conversation_id)
         # Remove the trailing assistant turn from the transcript and history.
         for i in reversed(range(self.transcript_layout.count())):
@@ -898,6 +1156,7 @@ class BettoWindow(QWidget):
             if isinstance(w, MessageRow) and w.bubble.role == "assistant":
                 discard(w)
                 break
+        self._retry_row = None
         if self.engine.history and self.engine.history[-1]["role"] == "assistant":
             self.engine.history.pop()
         if self.engine.history and self.engine.history[-1]["role"] == "user":
@@ -921,12 +1180,24 @@ class BettoWindow(QWidget):
 
     def _autosize_composer(self) -> None:
         doc_height = int(self.composer.document().size().height())
-        self.composer.setFixedHeight(max(52, min(150, doc_height + 24)))
+        wanted = doc_height + 24
+        self.composer.setFixedHeight(max(52, min(150, wanted)))
+        # A scrollbar only once the text is taller than the box can grow.
+        # Left on "as needed" it showed a stub of one beside a single line.
+        self.composer.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if wanted > 150
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
 
     def on_send(self, text: str | None = None) -> None:
         if self.thread is not None:
             return  # a turn is already running
-        text = text if text is not None else self.composer.toPlainText().strip()
+        # Anything that is not a string is a signal's stray argument, not a
+        # message - see the note where the Send button is connected.
+        if not isinstance(text, str):
+            text = self.composer.toPlainText()
+        text = text.strip()
         if not text:
             return
 
@@ -994,6 +1265,8 @@ class BettoWindow(QWidget):
                 bubble.row.set_source(
                     "built-in", local=True, detail=f"handled by {self.current_plan.intent}"
                 )
+        # A built-in reply is not something to retry.
+        self._offer_retry(None)
         self.refresh_sidebar()
 
     def on_token(self, token: str) -> None:
@@ -1037,9 +1310,13 @@ class BettoWindow(QWidget):
         self._flush_tokens()
         self.typing.stop()
         self.typing_row.hide()
-        self.add_message(f"Something went wrong: {message}", "system")
+        log.warning("turn failed: %s", message)
+        self.add_message(self._explain_failure(message), "system")
         self.teardown_thread()
-        self.set_status("Ready", "idle")
+        self.set_idle()
+        # A refused connection is the usual reason. Look now rather than
+        # waiting for the next timer tick, so the pill tells the truth.
+        self.check_backend()
 
     def on_reply_done(self) -> None:
         if getattr(self, "_closing", False):
@@ -1058,22 +1335,76 @@ class BettoWindow(QWidget):
             self.active_bubble.row.fit_to(self._available_width())
         self.typing.stop()
         self.typing_row.hide()
+        stopped = self.worker is not None and self.worker.cancelled
         if self._buffer:
             self.persist(
                 "assistant",
                 self._buffer,
                 self.current_plan.model if self.current_plan else None,
             )
-        elif self.active_bubble is None and self.current_plan and self.current_plan.streams:
-            self.add_message("(empty response)", "system")
+            if self.active_bubble is not None:
+                self._offer_retry(self.active_bubble.row)
+        elif (
+            not stopped
+            and self.active_bubble is None
+            and self.current_plan
+            and self.current_plan.streams
+        ):
+            # Not after Stop: pressing it before the first word arrived
+            # used to be reported as the model returning nothing.
+            self.add_message(
+                "The model returned nothing. Try again, or pick a different "
+                "model from the menu.",
+                "system",
+            )
         self.teardown_thread()
-        self.set_status("Ready", "idle")
+        if stopped:
+            self.flash_status("Stopped", "idle", 1500)
+        else:
+            self.set_idle()
         self.refresh_sidebar()
+        # The conversation just changed, so its place in the list has too.
+        self.refresh_chats()
 
     def stop_generation(self) -> None:
-        if self.worker is not None:
+        if self.worker is not None and not self.worker.cancelled:
             self.worker.cancel()
-            self.set_status("Stopped", "idle")
+            self.set_status("Stopping", "idle")
+
+    @staticmethod
+    def _explain_failure(message: str) -> str:
+        """Turn a raw exception into something a person can act on."""
+        lowered = message.lower()
+        if "connection" in lowered or "refused" in lowered or "max retries" in lowered:
+            return (
+                "I lost the connection to Ollama. Start it with `ollama serve` "
+                "and send that again."
+            )
+        if "404" in lowered or "not found" in lowered:
+            return (
+                "Ollama doesn't have that model. Pick another from the menu, "
+                "or pull it with `ollama pull`."
+            )
+        if "timed out" in lowered or "timeout" in lowered:
+            return "The model took too long to answer. Try again, or a smaller model."
+        return f"Something went wrong: {message}"
+
+    def _on_uncaught(self, summary: str) -> None:
+        """An error nobody caught. Logged already; say so, once in a while."""
+        if self._closing:
+            return
+        now = time.monotonic()
+        if now - self._last_error_at < 5.0:
+            return  # one line, not one per repaint
+        self._last_error_at = now
+        try:
+            self.add_message(
+                "Something went wrong inside Betto. It has been written to "
+                f"the log ({applog.log_path()}).\n{summary}",
+                "system",
+            )
+        except Exception:
+            log.exception("could not report an error in the window")
 
     def teardown_thread(self) -> None:
         # The "Loading <model>" timer only gets cancelled by the first token,
@@ -1256,30 +1587,100 @@ class BettoWindow(QWidget):
 
     def _file_action(self, action, written) -> None:
         try:
-            self.set_status(action(written.path), "idle")
+            message = action(written.path)
         except files.FileRefused as refusal:
-            self.set_status("Can't open that", "offline")
             self.add_message(str(refusal), "system")
+            # It may have been deleted outside Betto; stop listing it.
+            self.refresh_files()
         except OSError as exc:
-            self.set_status("Can't open that", "offline")
             self.add_message(f"Could not open {written.name}: {exc}", "system")
         else:
-            QTimer.singleShot(2500, lambda: self.set_status("Ready", "idle"))
+            if self.thread is None:
+                self.flash_status(message)
+
+    # Through the engine rather than straight at the stores, so a task
+    # ticked off with the mouse lands in the journal the same way as one
+    # ticked off in words. Before, "what did you do today" knew about one
+    # and not the other.
 
     def on_task_done(self, task_id: int) -> None:
-        self.engine.tasks.complete(task_id)
+        self.engine.complete_task(task_id)
         self.refresh_sidebar()
 
     def on_task_deleted(self, task_id: int) -> None:
-        self.engine.tasks.delete(task_id)
+        self.engine.delete_task(task_id)
         self.refresh_sidebar()
 
     def on_memory_deleted(self, memory_id: int) -> None:
-        self.engine.memory.delete(memory_id)
+        self.engine.forget(memory_id)
         self.refresh_sidebar()
+
+    # ── saving a conversation ────────────────────────────────────────────
+
+    def save_chat(self) -> None:
+        """Write the open conversation to the vault as a Markdown note."""
+        if self.thread is not None:
+            self.flash_status("Stop the reply first", "offline", 2000)
+            return
+        text = self.chats.export_markdown(self.conversation_id)
+        if not text:
+            self.flash_status("Nothing to save yet")
+            return
+        title = self.chats.title(self.conversation_id) or "conversation"
+        try:
+            written = self.engine.save_snippet(
+                text, "markdown", files.slugify(title, "conversation") + ".md"
+            )
+        except files.FileRefused as refusal:
+            self.add_message(str(refusal), "system")
+            return
+        except OSError as exc:
+            self.add_message(f"Could not save the conversation: {exc}", "system")
+            return
+        self.on_files_written([written])
+
+    # ── window state ─────────────────────────────────────────────────────
+
+    def _restore_window(self) -> None:
+        """Put the window back where it was, if that is still on a screen."""
+        if not config.sidebar_open:
+            self.sidebar.setMaximumWidth(0)
+            self.sidebar.setVisible(False)
+        saved = config.window
+        if not isinstance(saved, dict):
+            return
+        width = max(self.minimumWidth(), int(saved.get("w", 1080)))
+        height = max(self.minimumHeight(), int(saved.get("h", 740)))
+        self.resize(width, height)
+        x, y = saved.get("x"), saved.get("y")
+        if isinstance(x, int) and isinstance(y, int):
+            # A position saved on a monitor that is no longer plugged in
+            # would open the window somewhere it cannot be reached.
+            target = QRect(x, y, width, height)
+            visible = any(
+                screen.availableGeometry().intersects(target)
+                for screen in QGuiApplication.screens()
+            )
+            if visible:
+                self.move(x, y)
+        if saved.get("maximized"):
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+    def _remember_window(self) -> None:
+        normal = self.normalGeometry() if self.isMaximized() else self.geometry()
+        config.window = {
+            "w": normal.width(),
+            "h": normal.height(),
+            "x": normal.x(),
+            "y": normal.y(),
+            "maximized": self.isMaximized(),
+        }
+        settings.save()
 
     def closeEvent(self, event):
         self._closing = True
+        self._offline_timer.stop()
+        self._remember_window()
         self._paint_timer.stop()
         if hasattr(self, "_warmup"):
             self._warmup.stop()
@@ -1290,8 +1691,8 @@ class BettoWindow(QWidget):
             # is half torn down, and the slot touches widgets Qt has
             # started destroying.
             for signal in (self.worker.planned, self.worker.instant,
-                           self.worker.token, self.worker.finished,
-                           self.worker.failed):
+                           self.worker.token, self.worker.wrote,
+                           self.worker.finished, self.worker.failed):
                 try:
                     signal.disconnect()
                 except TypeError:
@@ -1316,12 +1717,42 @@ class BettoWindow(QWidget):
         super().closeEvent(event)
 
 
+def _claim_taskbar_identity() -> None:
+    """Tell Windows this is Betto, not "Python".
+
+    Without an identity of its own the window is grouped under the Python
+    interpreter on the taskbar and wears Python's icon, whatever icon the
+    window itself has been given. Has to happen before any window exists.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Betto.Assistant"
+        )
+    except Exception:
+        log.info("could not set the taskbar identity", exc_info=True)
+
+
 def run() -> None:
+    applog.setup()
+    applog.install_hooks()
+    settings.load()
+    _claim_taskbar_identity()
+
     app = QApplication(sys.argv)
     app.setApplicationName("Betto")
+    app.setApplicationDisplayName("Betto")
+    app.setApplicationVersion(VERSION)
+    app.setWindowIcon(brand.app_icon())
+    log.info("Betto %s starting", VERSION)
     window = BettoWindow()
     window.show()
-    sys.exit(app.exec())
+    code = app.exec()
+    log.info("Betto closed (%s)", code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

@@ -61,6 +61,15 @@ _PATHS = {
         'stroke-linejoin="round" fill="none"/>'
     ),
     "stop": '<rect x="6.5" y="6.5" width="11" height="11" rx="2.2"/>',
+    "chat": (
+        '<path d="M4.5 5.2h15a1.6 1.6 0 0 1 1.6 1.6v9a1.6 1.6 0 0 1-1.6 1.6h-8.2'
+        'L7 20.6v-3.2H4.5a1.6 1.6 0 0 1-1.6-1.6v-9a1.6 1.6 0 0 1 1.6-1.6Z" '
+        'stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/>'
+    ),
+    "plus": (
+        '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" '
+        'stroke-linecap="round" fill="none"/>'
+    ),
     "clear": (
         '<path d="M20 5.5 4 5.5M13.5 2.8v2.7M9 12v6M15 12v6M5.6 5.5 6.8 20.4'
         'a1.4 1.4 0 0 0 1.4 1.3h7.6a1.4 1.4 0 0 0 1.4-1.3L18.4 5.5" '

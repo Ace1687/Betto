@@ -133,7 +133,7 @@ def main():
 
     print("\n[first run]")
     cards = win.findChildren(ExampleCard)
-    check("three clickable examples", len(cards) == 3, str(len(cards)))
+    check("four clickable examples", len(cards) == 4, str(len(cards)))
     check("no welcome paragraph bubble", win._first_run is not None)
     shot(win, app, "01-first-run-light.png")
 

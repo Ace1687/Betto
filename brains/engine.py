@@ -17,7 +17,7 @@ from memory.store import MemoryStore
 from tasks.manager import TaskManager
 import tools.registry  # noqa: F401 — side-effect: registers built-in tools
 from tools.registry import get as get_tool
-from web.search import format_results, search
+from web.search import SearchFailed, format_results, format_sources, search
 
 
 @dataclass
@@ -72,14 +72,6 @@ class Engine:
             choice.reason, decision.source, choice.loaded,
         )
 
-    def route(self, text: str) -> str:
-        """Intent only — kept for callers that don't need the task kind."""
-        return router.route(text)
-
-    def is_streaming_intent(self, intent: str) -> bool:
-        """Anything the model writes. Tasks and memory are instant."""
-        return intent in ("chat", "search", "file")
-
     # ── instant intents ──────────────────────────────────────────────────
 
     # Matched in a fixed order, and on sentence *shape* rather than on a
@@ -127,16 +119,46 @@ class Engine:
         if self._DONE.search(text):
             if not ids:
                 return "Which task ID? Try: done 3"
-            self.tasks.complete(int(ids[0]))
-            return f"Task {ids[0]} marked done."
+            return self.complete_task(int(ids[0]))
 
         if self._DROP.search(text):
             if not ids:
                 return "Which task ID? Try: delete 3"
-            self.tasks.delete(int(ids[0]))
-            return f"Task {ids[0]} deleted."
+            return self.delete_task(int(ids[0]))
 
         return "Try: add task <title> | list tasks | done <id> | delete <id>"
+
+    # These three are what the sidebar buttons call too, so a task ticked
+    # off with the mouse is recorded exactly like one ticked off in words.
+    #
+    # They look the row up first. They used to act on whatever number was in
+    # the message and report success regardless: "done 99" answered "Task 99
+    # marked done" with no task 99 anywhere.
+
+    def complete_task(self, task_id: int) -> str:
+        task = self.tasks.get(task_id)
+        if task is None:
+            return f"There is no task {task_id}. Say 'list tasks' to see the ids."
+        if not self.tasks.complete(task_id):
+            return f"Task {task_id} was already done."
+        self.journal.record(journal.TASK, f"completed task '{task['title']}'")
+        return f"Marked done: [{task_id}] {task['title']}"
+
+    def delete_task(self, task_id: int) -> str:
+        task = self.tasks.get(task_id)
+        if task is None or not self.tasks.delete(task_id):
+            return f"There is no task {task_id}. Say 'list tasks' to see the ids."
+        self.journal.record(journal.TASK, f"deleted task '{task['title']}'")
+        return f"Task {task_id} deleted: {task['title']}"
+
+    def forget(self, memory_id: int) -> str:
+        fact = self.memory.get(memory_id)
+        if fact is None or not self.memory.delete(memory_id):
+            return (
+                f"There is no memory {memory_id}. "
+                "Ask 'what do you remember' to see the ids."
+            )
+        return f"Memory {memory_id} deleted: {fact['content']}"
 
     def _list_tasks(self) -> str:
         pending = self.tasks.list("pending")
@@ -168,18 +190,26 @@ class Engine:
             ids = re.findall(r"\d+", text)
             if not ids:
                 return "Which memory ID? Try: forget 3"
-            self.memory.delete(int(ids[0]))
-            return f"Memory {ids[0]} deleted."
+            return self.forget(int(ids[0]))
 
         # 3) save - last, so it only catches what isn't a read or a delete
         if any(k in lower for k in ("remember", "save", "store", "note that")):
+            # Take the instruction off the front and keep the fact. Only the
+            # bare verb used to be stripped, so "please remember that my exam
+            # is on the 14th" was stored with "please remember that" still
+            # attached - and then fed to the model in that form.
             content = re.sub(
-                r"^\s*(remember|save this|store this|make a note (that|of))\b[:,\s]*",
+                r"^\s*(please\s+)?((can|could|will|would) you\s+)?(please\s+)?"
+                r"(remember|save this|store this|make a note (that|of)|note that)\b"
+                r"[:,\s]*(that\b[:,\s]*)?",
                 "", text, flags=re.I,
             ).strip()
             if not content:
                 return "What should I remember?"
+            before = self.memory.db.scalar("SELECT COUNT(*) FROM memories")
             mid = self.memory.save(content)
+            if self.memory.db.scalar("SELECT COUNT(*) FROM memories") == before:
+                return f"I already have that (#{mid})."
             self.journal.record(journal.FACT, f"remembered '{content[:60]}'")
             return f"Remembered (#{mid})."
 
@@ -326,14 +356,35 @@ class Engine:
         showed a question and answer the model had no record of — the next
         "what did you just say" was answered blind.
         """
+        # Longest phrase first. With bare "search" ahead of "search for",
+        # the alternation took the short one and the query sent to the
+        # search engine began with a stray "for".
         query = (
-            re.sub(r"\b(search|look up|find online|search for)\b", "", text, flags=re.I).strip()
+            re.sub(
+                r"\b(search (the web |online )?for|search|look up|find online|google)\b",
+                "", text, count=1, flags=re.I,
+            ).strip(" ?.!,:")
             or text
         )
         self.history.append({"role": "user", "content": text})
         collected: list[str] = []
         try:
-            results = search(query)
+            # A failed search used to come back as a fake result titled
+            # "Search error", which was then handed to the model to
+            # summarise - so being offline produced a confident paragraph
+            # about an error message.
+            try:
+                results = search(query)
+            except SearchFailed as failure:
+                results = None
+                problem = f"I couldn't search the web just now: {failure}"
+            else:
+                problem = "" if results else f"Nothing came back for \u201c{query}\u201d."
+            if problem:
+                collected.append(problem)
+                yield problem
+                return
+
             summary = format_results(results)
             msgs = [
                 {
@@ -347,6 +398,11 @@ class Engine:
             ):
                 collected.append(token)
                 yield token
+            # Where it came from. A summary of the web with nothing to check
+            # it against is a rumour. Shown, but kept out of history: links
+            # are no use to the model and cost context on every later turn.
+            if collected and not (cancel is not None and cancel.is_set()):
+                yield format_sources(results)
         finally:
             self._record(collected)
 

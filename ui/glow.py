@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from PyQt6.QtCore import QPointF, QRect, Qt
 from PyQt6.QtGui import QColor, QPainter, QPixmap, QRadialGradient
 
-from ui.theme import Palette
+from ui.theme import BRAND_A, BRAND_B, Palette
 
 # Where the light comes from, as fractions of the window, with a radius and a
 # relative strength. Deliberately asymmetric - two sources at matching heights
@@ -72,9 +72,9 @@ class Glow:
         reach = max(width, height)
         peak = ALPHA.get(palette.name, 24) * intensity
 
-        # Two hues, so the light has some depth rather than reading as one
-        # flat wash of brand colour.
-        hues = (QColor(palette.primary), QColor(palette.primary_soft))
+        # The logo's own two colours, pink and coral, so the room is lit
+        # by the brand rather than by a UI colour that changes per theme.
+        hues = (QColor(BRAND_A), QColor(BRAND_B))
 
         for index, (fx, fy, radius, weight) in enumerate(SOURCES):
             colour = QColor(hues[index % len(hues)])
