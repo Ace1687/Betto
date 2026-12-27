@@ -32,8 +32,10 @@ Eventually I found a real reason for it to exist: I wanted an assistant that act
 | Version | When | What changed |
 |---|---|---|
 | **Jarvis** | 2025 | Learning phase. One Python file built from tutorials: typed commands, saving notes, opening websites. |
-| **Betto v1** | Apr 2026 | Renamed and rebuilt as a desktop app with voice activation (Ctrl+B or "Hey Betto") and tools for web search and writing files. It relied on paid online AI services. ([repo](https://github.com/Ace1687/Betto)) |
-| **Betto v2** | Sep 2026 → now | Rewritten from scratch to run 100% locally, with a modern interface, memory, tasks, and an automated test suite. **This repo.** |
+| **Betto v1** | Apr 2026 | Renamed and rebuilt as a desktop app with voice activation (Ctrl+B or "Hey Betto") and tools for web search and writing files. It relied on paid online AI services. |
+| **Betto v2** | Sep 2026 → now | Rewritten from scratch to run 100% locally, with a modern interface, memory, tasks, and an automated test suite. **This is the version in this repo.** |
+
+The earlier versions were stepping stones and aren't published. Everything I learned from them went into this one.
 
 <p align="center"><img src="docs/screenshots/writing-code.png" width="720" alt="Betto writing a Python script and saving it as a file"></p>
 
