@@ -93,4 +93,8 @@ tests/            unit tests and tests that drive the real window
 
 More detail: [User guide](docs/USER-GUIDE.md) · [How file writing stays safe](FILES.md) · [Memory and journal](MEMORY.md) · [Coding style packs](CODING.md) · [Code review](REVIEW.md) · [Testing](TESTING.md)
 
+## License
+
+© 2025–2026 Abdulaziz Alhammadi. **All rights reserved.** You're welcome to read the code here, but please don't copy, reuse or redistribute it without asking me first. See [LICENSE](LICENSE). If you'd like to use part of it, open an issue and ask.
+
 <p align="center"><sub>Built by <a href="https://github.com/Ace1687">Abdulaziz Alhammadi</a> · <a href="https://ace1687.github.io">ace1687.github.io</a></sub></p>
