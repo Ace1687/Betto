@@ -45,6 +45,8 @@ Eventually I found a real reason for it to exist: I wanted an assistant that act
 
 **A full code review.** Before version 2.1 I went through every file hunting for bugs, and I reproduced each one before fixing it. Some favourites: the Send button that did nothing, a crash from switching between light and dark mode too quickly, and Betto confidently saying "Task 99 marked done" when task 99 didn't exist. All of them are in [REVIEW.md](REVIEW.md), each with the test that now guards against it.
 
+**Measuring instead of guessing.** Before choosing which AI models Betto uses, I timed three of them on my laptop. I found that the laptop's graphics chip was sitting completely unused, and that renaming two labels fixed my message-sorting model better than switching to a bigger one would have. The whole experiment is written up in plain language in [Can an ordinary laptop run its own AI?](docs/RESEARCH-ai-on-a-laptop.md)
+
 <p align="center"><img src="docs/screenshots/building-a-website.png" width="720" alt="Betto building a small website project"></p>
 
 ## How I build
@@ -91,7 +93,7 @@ coding/           per-language style guides she follows when writing code
 tests/            unit tests and tests that drive the real window
 ```
 
-More detail: [User guide](docs/USER-GUIDE.md) · [How file writing stays safe](FILES.md) · [Memory and journal](MEMORY.md) · [Coding style packs](CODING.md) · [Code review](REVIEW.md) · [Testing](TESTING.md)
+More detail: [User guide](docs/USER-GUIDE.md) · [Research note: AI on a laptop](docs/RESEARCH-ai-on-a-laptop.md) · [How file writing stays safe](FILES.md) · [Memory and journal](MEMORY.md) · [Coding style packs](CODING.md) · [Code review](REVIEW.md) · [Testing](TESTING.md)
 
 ## License
 
