@@ -25,6 +25,14 @@ config.use_llm_router = False
 config.files_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-out-"))
 config.notes_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-notes-"))
 
+# Second layer: even if something sets those back to None, "the Desktop"
+# is a temporary folder as far as this process can tell.
+import files as _files
+
+_fake_desktop = pathlib.Path(tempfile.mkdtemp(prefix="betto-smoke-desktop-"))
+(_fake_desktop / "BettoVault").mkdir()
+_files._desktop = lambda: _fake_desktop
+
 import time
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QTimer
@@ -37,7 +45,7 @@ from brains import llm
 _stop = threading.Event()
 
 
-def fake_stream(messages, model=None, think=None, cancel=None):
+def fake_stream(messages, model=None, think=None, cancel=None, options=None):
     # Paced like a real CPU reply, so a turn is genuinely still in flight
     # when the test pokes at it.
     import time as _t

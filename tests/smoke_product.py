@@ -25,6 +25,14 @@ config.data_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-prod-"))
 config.use_llm_router = False
 config.files_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-prod-out-"))
 config.notes_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-prod-notes-"))
+
+# Second layer: even if something sets those back to None, "the Desktop"
+# is a temporary folder as far as this process can tell.
+import files as _files
+
+_fake_desktop = pathlib.Path(tempfile.mkdtemp(prefix="betto-smoke-desktop-"))
+(_fake_desktop / "BettoVault").mkdir()
+_files._desktop = lambda: _fake_desktop
 config.reduced_motion = False
 config.start_ollama = False  # never launch a real server from a test
 
@@ -42,16 +50,33 @@ SCRIPT = (
 )
 
 
-def fake_stream(messages, model=None, think=None, cancel=None):
-    wants_file = "produce a file" in messages[0]["content"]
-    for word in (SCRIPT if wants_file else "one two three four five six ").split(" "):
+SITE = (
+    "A small site.\n\nPROJECT: PianoFun\n\n"
+    "FILE: index.html\n```html\n<!doctype html>\n<html lang=\"en\">\n<head>\n"
+    "<title>PianoFun</title>\n<link rel=\"stylesheet\" href=\"style.css\">\n</head>\n"
+    "<body>\n<h1>Pianos</h1>\n<script src=\"script.js\" defer></script>\n</body>\n</html>\n```\n\n"
+    "FILE: style.css\n```css\nbody { margin: 0; }\nh1 { color: crimson; }\n```\n\n"
+    "FILE: script.js\n```javascript\nconst heading = document.querySelector(\"h1\");\n"
+    "heading.addEventListener(\"click\", () => heading.classList.toggle(\"on\"));\n```\n"
+)
+
+
+def fake_stream(messages, model=None, think=None, cancel=None, options=None):
+    system = messages[0]["content"]
+    if "build a website" in system:
+        reply = SITE
+    elif "produce a file" in system:
+        reply = SCRIPT
+    else:
+        reply = "one two three four five six "
+    for word in reply.split(" "):
         if cancel is not None and cancel.is_set():
             return
         time.sleep(0.01)
         yield word + " "
 
 
-def silent_stream(messages, model=None, think=None, cancel=None):
+def silent_stream(messages, model=None, think=None, cancel=None, options=None):
     for _ in range(200):
         if cancel is not None and cancel.is_set():
             return
@@ -162,6 +187,53 @@ try:
     win.new_chat()
     pump(0.3)
     check("and is gone from the next conversation", len(rows(win, FileCard)) == 0)
+
+    print("[a website becomes a project]")
+    import files as files_module
+    launched = []
+    real_popen, real_browser = files_module.subprocess.Popen, files_module.webbrowser.open
+    win.on_send("make me an interactive website about pianos")
+    idle(win, 15)
+    # Stubbed only now: the turn itself runs Node to check the JavaScript,
+    # and that needs the real Popen.
+    files_module.subprocess.Popen = lambda command, **kw: launched.append(command)
+    files_module.webbrowser.open = lambda url: launched.append(["browser", url])
+    cards = rows(win, FileCard)
+    check("one card for the whole site", len(cards) == 1, str(len(cards)))
+    if cards:
+        card = cards[0]
+        project = card.written
+        check("it is a folder named for the site",
+              project.is_project and project.name == "piano-fun", project.name)
+        check("holding all three files",
+              project.listing == ["index.html", "style.css", "script.js"],
+              str(project.listing))
+        check("the card names the folder and lists the files",
+              card.name_label.text() == "piano-fun/" and "style.css" in card.meta_label.text(),
+              card.meta_label.text())
+        check("it offers a preview", card.preview_btn is not None)
+        card.preview_btn.click()
+        pump(0.1)
+        check("Preview opens index.html in the browser",
+              launched and launched[-1][0] == "browser"
+              and launched[-1][1].endswith("piano-fun/index.html"), str(launched[-1:]))
+        card.open_btn.click()
+        pump(0.1)
+        check("Open hands the editor the folder, not one file",
+              pathlib.Path(launched[-1][-1]) == project.path, str(launched[-1:]))
+        reply = [r for r in rows(win, MessageRow) if r.role == "assistant"][-1].bubble.text()
+        check("the reply says what was made and that it was checked",
+              "Made **piano-fun/**" in reply and "Checked" in reply, reply[-160:])
+        check("the marker lines are gone from the bubble",
+              "PROJECT:" not in reply and "FILE:" not in reply)
+        pump(0.2)
+        names = [win.file_list.itemAt(i).widget()._name
+                 for i in range(win.file_list.count())
+                 if hasattr(win.file_list.itemAt(i).widget(), "_name")]
+        check("the sidebar lists the project", "piano-fun/" in names, str(names))
+    files_module.subprocess.Popen, files_module.webbrowser.open = real_popen, real_browser
+    win.new_chat()
+    pump(0.3)
 
     print("[stop before the first word]")
     llm.stream_chat = silent_stream

@@ -78,8 +78,8 @@ class Writing(unittest.TestCase):
         config.notes_dir = self.notes
 
     def tearDown(self):
-        config.files_dir = None
-        config.notes_dir = None
+        config.files_dir = support.FILES_DIR
+        config.notes_dir = support.NOTES_DIR
 
     def test_code_lands_in_the_workspace(self):
         written = files.write("hello.py", "print('hi')", "python")
@@ -125,8 +125,8 @@ class Opening(unittest.TestCase):
         config.notes_dir = self.work
 
     def tearDown(self):
-        config.files_dir = None
-        config.notes_dir = None
+        config.files_dir = support.FILES_DIR
+        config.notes_dir = support.NOTES_DIR
 
     def test_a_file_outside_the_workspace_is_refused(self):
         outside = Path(tempfile.mkdtemp()) / "elsewhere.txt"

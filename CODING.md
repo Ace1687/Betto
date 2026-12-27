@@ -35,6 +35,37 @@ That happens even when a smaller model is already warm, because the point of
 sending a C++ question to a coding model is that the answer is different, not
 that it arrives sooner.
 
+## 3. Settings that suit code
+
+- **A lower temperature.** Ollama's default of 0.8 is tuned for conversation.
+  For code it buys variety nobody asked for; Betto asks for 0.3
+  (`config.code_temperature`) whenever the reply is code or a file.
+- **Room for the file.** When you ask for a file, 2,400 tokens of the window
+  are held back for the reply and older conversation gives way. Before, only
+  512 were held back, so a website asked for late in a long chat was cut off
+  partway through.
+- **A website gets all three packs** - HTML, CSS and JavaScript - instead of
+  the usual two.
+
+Measured on this machine with `qwen2.5-coder:7b` building a three-file
+website:
+
+| Context | Prompt | Reply | Time | Memory |
+|---|---|---|---|---|
+| 4096 | 965 tokens | 1,273 tokens | about 5 min | 5.1 GB |
+| 8192 | 965 tokens | 806 tokens | about 3 min | 5.5 GB |
+
+So an ordinary site needs about 2,200 tokens in all. Writing one fits in
+4096 - but *changing* one does not: the files have to go in and come back
+out, and the chess site alone is about 2,500 tokens each way. So the coding
+model runs at 8192 (`config.code_num_ctx`), on every request, which costs
+0.4 GB and nothing in speed. Conversation stays at 4096.
+
+- **The coding model writes code, whatever is loaded.** A website asked for
+  straight after a chat used to be written by the chat model, because it was
+  warm. It is always `qwen2.5-coder:7b` now, and the first reply waits for it
+  to load.
+
 ## Why not actually fine-tune a model?
 
 Because this machine can't, and saying otherwise would waste your time.

@@ -7,7 +7,7 @@ keys, no account. It talks to models served by [Ollama](https://ollama.com),
 picks one per message, remembers what you tell it, keeps a to-do list, writes
 files, and knows what it did and where.
 
-Version 2.1.0.
+Version 2.3.0.
 
 ## Start it
 
@@ -31,9 +31,12 @@ First time on a new machine:
 | You say | What happens |
 |---|---|
 | anything | She answers, with the model that suits the question |
-| `write a python script that …` | Writes it to **Desktop/Betto files** and shows a card to open it |
+| `write a python script that …` | Writes it to **Desktop/Betto files**, checks it parses, and shows a card to open it |
+| `make me a website about …` | Makes a folder with `index.html`, `style.css` and `script.js`, linked and checked, with Preview and Open buttons |
+| `the calculator doesn't work` · `add a plus button to it` · `fix it` | Reads the project on disk, checks it, fixes it in place and keeps the old version |
+| `put them into a folder` | Turns code that came back in the chat into a linked folder, without the model |
 | `write me a note about …` | Writes Markdown to the vault's **Inbox** |
-| `add task …` · `list tasks` · `done 3` | The to-do list |
+| `add task …` · `list tasks` · `done 3` · `do task 3` | The to-do list. "Do" carries the task out if it is something she can do |
 | `remember …` · `what do you remember about …` · `forget 2` | Facts about you |
 | `search for …` | Looks it up and summarises, with links to the sources |
 | `where did you put that script?` | Answers from her own record of what she did |
@@ -82,7 +85,7 @@ files after changing it:
 ## More
 
 - [REVIEW.md](REVIEW.md) — the code and bug review behind 2.1.0
-- [FILES.md](FILES.md) — how file writing works, and why it is safe
+- [FILES.md](FILES.md) — files, website projects, and why writing them is safe
 - [MEMORY.md](MEMORY.md) — memory, journal and chats, and how they differ
 - [CODING.md](CODING.md) — teaching her your house style for each language
 - [TESTING.md](TESTING.md) — running the tests

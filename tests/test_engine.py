@@ -259,8 +259,8 @@ class FileWriting(unittest.TestCase):
 
     def tearDown(self):
         llm.stream_chat = self._real
-        config.files_dir = None
-        config.notes_dir = None
+        config.files_dir = support.FILES_DIR
+        config.notes_dir = support.NOTES_DIR
 
     def reply_with(self, text):
         llm.stream_chat = FakeStream(tuple(text))
@@ -356,8 +356,8 @@ class NoteWriting(unittest.TestCase):
 
     def tearDown(self):
         llm.stream_chat = self._real
-        config.files_dir = None
-        config.notes_dir = None
+        config.files_dir = support.FILES_DIR
+        config.notes_dir = support.NOTES_DIR
 
     def test_a_prose_reply_to_a_note_request_becomes_the_note(self):
         """The model writes the note instead of a fenced block, which is the

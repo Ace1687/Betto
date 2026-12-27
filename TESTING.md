@@ -6,11 +6,24 @@ library. (`pytest` runs them unchanged if you ever add it.)
 Every suite redirects the data directory to a temporary folder, so running
 them never touches the real databases in `~/.betto`.
 
+## Tests cannot reach your files
+
+`tests/support.py` points every folder at a temporary directory **and**
+replaces the function that finds the Desktop, so that even a test which
+forgets to set a folder cannot find the real one. Anything that deletes
+checks first that it is inside the temp directory, and refuses otherwise.
+
+This is belt and braces because the belt failed once. On 15 November 2026 a
+new test ran after older tests that had reset the folder to "work it out",
+which resolved to the real `Desktop/Betto files`. It deleted one file there
+and left test notes in the vault. The file was restored from the chat it was
+saved from; `test_projects.Safety` now fails the suite if that can recur.
+
 ## Unit tests
 
     python -m unittest discover -s tests -t .
 
-211 tests covering the engine (intents, history integrity, context budget,
+305 tests covering the engine (intents, history integrity, context budget,
 file writing), the router, the stores (including concurrent access from two
 threads), the Ollama transport, the Markdown renderer, the activity journal,
 the per-language coding packs, and `files.py` - which gets the most
@@ -26,6 +39,7 @@ a Qt platform that does not open a window:
     python tests/smoke_ui.py
     python tests/smoke_files.py
     python tests/smoke_product.py
+    python tests/smoke_revise.py
 
 `smoke_gui.py` covers the lifecycle: sending, stopping mid-reply, retry,
 switching and deleting conversations, orphaned widgets, and closing the window
@@ -41,7 +55,18 @@ than calling the handler, toggles the theme twice inside one fade, fills the
 sidebar, takes Ollama away and brings it back, and checks that settings and
 the window size are remembered. One check per bug in `REVIEW.md`.
 
-`tests/test_product.py` is its unit-level counterpart, and also holds the
+`tests/test_revise.py` and `tests/smoke_revise.py` replay the evening of 15
+November 2026, from the chat history: a chess site written by the wrong
+model, a calculator whose page and script disagreed about a name, "put them
+into a folder" answered with the task manager's usage line, and "the
+calculator doesn't work" answered with the same code again. Each of those is
+a test, in his own words.
+
+`tests/test_projects.py` covers websites and other multi-file projects: the
+folder's name, the files being made to agree with each other, the checks,
+Preview and Open, and the paths a model is not allowed to write to.
+
+`tests/test_product.py` is the review's unit-level counterpart, and also holds the
 contrast test: every text and background pair in both themes is checked
 against WCAG AA, so a colour change that breaks legibility fails the suite.
 

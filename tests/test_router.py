@@ -40,7 +40,10 @@ class RegexFastPath(unittest.TestCase):
                   "build me a website",
                   "fix this traceback"]:
             with self.subTest(q=q):
-                self.assertIn(router._regex_intent(q), (None, "chat"))
+                # "file" joined the list in 2.2: building a website writes
+                # one. The point of this test is unchanged - never a task,
+                # never a search.
+                self.assertIn(router._regex_intent(q), (None, "chat", "file"))
 
 
 class ModelLabels(unittest.TestCase):

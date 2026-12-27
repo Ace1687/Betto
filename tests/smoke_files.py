@@ -24,6 +24,14 @@ WORK = pathlib.Path(tempfile.mkdtemp(prefix="betto-fsmoke-"))
 config.data_dir = WORK / "data"
 config.files_dir = WORK / "out"
 config.notes_dir = WORK / "notes"
+
+# Second layer: even if something sets those back to None, "the Desktop"
+# is a temporary folder as far as this process can tell.
+import files as _files
+
+_fake_desktop = pathlib.Path(tempfile.mkdtemp(prefix="betto-smoke-desktop-"))
+(_fake_desktop / "BettoVault").mkdir()
+_files._desktop = lambda: _fake_desktop
 config.use_llm_router = False
 
 from PyQt6.QtCore import QCoreApplication, QEvent  # noqa: E402
@@ -35,7 +43,7 @@ from brains import llm  # noqa: E402
 REPLY = {"text": ""}
 
 
-def fake_stream(messages, model=None, think=None, cancel=None):
+def fake_stream(messages, model=None, think=None, cancel=None, options=None):
     for word in REPLY["text"].split(" "):
         if cancel is not None and cancel.is_set():
             return

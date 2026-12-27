@@ -34,6 +34,7 @@ def handle_slash(text: str) -> bool:
             "  /did                — what Betto has done, and where\n"
             "  /languages          — coding guidance she has loaded\n"
             "  /open <n>           — open one of them in your editor\n"
+            "  /preview <n>        — show a page or website in your browser\n"
             "  /write [name]       — save the last code block to a file\n"
             "  /run <cmd>          — execute shell command\n"
             "  /model <name>       — switch Ollama model\n"
@@ -99,7 +100,8 @@ def handle_slash(text: str) -> bool:
             return True
         cli.print_info(
             "\n".join(
-                f"  [{i}] {f.name}  ({f.size:,} bytes)  {f.path.parent}"
+                f"  [{i}] {f.name}{'/' if f.is_project else ''}  "
+                f"({f.size:,} bytes)  {f.path.parent}"
                 for i, f in enumerate(recent, 1)
             )
         )
@@ -116,6 +118,22 @@ def handle_slash(text: str) -> bool:
             return True
         try:
             cli.print_info(files.open_file(recent[int(argument) - 1].path))
+        except (files.FileRefused, OSError) as exc:
+            cli.print_error(str(exc))
+        return True
+
+    if text.startswith("/preview"):
+        recent = files.recent(10)
+        argument = text[8:].strip()
+        if not argument.isdigit() or not 1 <= int(argument) <= len(recent):
+            cli.print_error(f"Which one? /preview 1 to /preview {len(recent)}.")
+            return True
+        entry = recent[int(argument) - 1].entry
+        if entry is None:
+            cli.print_error("That one isn't a web page.")
+            return True
+        try:
+            cli.print_info(files.preview(entry))
         except (files.FileRefused, OSError) as exc:
             cli.print_error(str(exc))
         return True
@@ -200,8 +218,11 @@ def answer(text: str) -> None:
         cli.stream_response(engine.stream_chat(text))
         return
 
+    request = plan.request or text
     if not plan.streams:
-        cli.print_response(engine.handle_instant(plan.intent, text))
+        cli.print_response(engine.handle_instant(plan.intent, request))
+        for written in engine.written:
+            cli.print_info(f"wrote {written.path}  (/open 1 to read it)")
         return
 
     # Say which brain is about to answer, and why — a quality drop from a
@@ -209,7 +230,11 @@ def answer(text: str) -> None:
     cli.print_info(f"{plan.model}  ({plan.kind} · {plan.why} · route: {plan.route_source})")
     if not plan.preloaded:
         cli.print_info("loading that model — first reply will be slow")
-    cli.stream_response(engine.stream_reply(plan.intent, text, plan.model))
+    if plan.project is not None:
+        cli.print_info(f"working on {plan.project.path}")
+    cli.stream_response(
+        engine.stream_reply(plan.intent, request, plan.model, project=plan.project)
+    )
     for written in engine.written:
         cli.print_info(f"wrote {written.path}  (/open 1 to read it)")
 

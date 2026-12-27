@@ -162,6 +162,29 @@ class BackendProbe(QObject):
         self.done.emit(available, models, resolved)
 
 
+class Job(QObject):
+    """Runs one function off the UI thread and hands back what it returned.
+
+    For the things a button does that are not a conversation turn but still
+    touch the disk - saving a reply's code as a folder runs Node over the
+    result, and that is a few hundred milliseconds the window should not
+    spend frozen.
+    """
+
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, work):
+        super().__init__()
+        self._work = work
+
+    def run(self) -> None:
+        try:
+            self.done.emit(self._work())
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 class ChatWorker(QObject):
     """Runs the whole turn — routing and reply — off the UI thread.
 
@@ -197,14 +220,19 @@ class ChatWorker(QObject):
         try:
             plan = self.engine.plan(self.text)
             self.planned.emit(plan)
+            # Usually what was typed. For "do task 3" it is the task itself.
+            request = plan.request or self.text
 
             if not plan.streams:
-                self.instant.emit(self.engine.handle_instant(plan.intent, self.text))
+                self.instant.emit(self.engine.handle_instant(plan.intent, request))
+                # An instant reply can make files too: "put them in a folder".
+                if self.engine.written:
+                    self.wrote.emit(list(self.engine.written))
                 self.finished.emit()
                 return
 
             stream = self.engine.stream_reply(
-                plan.intent, self.text, plan.model, self._cancel
+                plan.intent, request, plan.model, self._cancel, plan.project
             )
             try:
                 for tok in stream:
@@ -295,6 +323,17 @@ class BettoWindow(QWidget):
         self._offline_timer = QTimer(self)
         self._offline_timer.setInterval(OFFLINE_RETRY_MS)
         self._offline_timer.timeout.connect(self.check_backend)
+
+        # A website takes five to ten minutes on this machine. With nothing
+        # on screen counting, a window that is working looks exactly like a
+        # window that has hung - and the first one was closed after thirty
+        # seconds for that reason.
+        self._turn_started = 0.0
+        self._working_label = ""
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._show_elapsed)
+        self._jobs: set = set()
 
         self._build()
         self._shortcuts()
@@ -712,7 +751,22 @@ class BettoWindow(QWidget):
     # purpose - it should read as the machine waking up, not as a disco.
     GLOW_WORKING = 1.5
 
+    def _show_elapsed(self) -> None:
+        if self.thread is None or self._closing or not self._working_label:
+            return
+        seconds = int(time.monotonic() - self._turn_started)
+        if seconds < 5:
+            return
+        label = f"{self._working_label}  \u00b7  {seconds // 60}:{seconds % 60:02d}"
+        if self.active_bubble is not None:
+            words = len(self._buffer.split())
+            if words:
+                label += f"  \u00b7  {words:,} words"
+        self.status.setText(label)
+
     def set_status(self, text: str, state: str) -> None:
+        # What the elapsed-time tick keeps showing while a turn runs.
+        self._working_label = text if state == "thinking" and self.thread is not None else ""
         self.status.setText(text)
         self.status.setProperty("state", state)
         self.set_glow(self.GLOW_WORKING if state == "thinking" else 1.0)
@@ -855,6 +909,8 @@ class BettoWindow(QWidget):
         row = MessageRow(bubble, role)
         bubble.row = row
         row.regenerate.connect(self.regenerate)
+        row.save_all.connect(lambda: self.on_save_all(row))
+        row.offer_save_all(role == "assistant" and self._worth_a_folder(text))
         bubble.save_requested.connect(self.on_save_block)
         # keep the stretch and the typing row at the bottom
         self.transcript_layout.insertWidget(self.transcript_layout.count() - 2, row)
@@ -1209,7 +1265,8 @@ class BettoWindow(QWidget):
 
     def start_turn(self, text: str) -> None:
         self.current_plan = None
-        self.set_status("Routing", "thinking")
+        self._turn_started = time.monotonic()
+        self._elapsed_timer.start()
         self.send_btn.setEnabled(False)
         self.send_btn.setText("…")
         self.stop_btn.show()
@@ -1240,6 +1297,12 @@ class BettoWindow(QWidget):
         self.worker.finished.connect(self.on_reply_done)
         self.worker.failed.connect(self.on_reply_failed)
         self.thread.start()
+        # After the thread exists: set_status only remembers a label to
+        # keep ticking when a turn is running.
+        self.set_status("Routing", "thinking")
+
+    # What the pill says while each kind of turn runs.
+    WORKING = {"file": "Writing", "revise": "Fixing", "search": "Searching"}
 
     def _say_loading(self) -> None:
         if self.active_bubble is None:
@@ -1251,7 +1314,10 @@ class BettoWindow(QWidget):
             return
         self.current_plan = plan
         if plan.streams:
-            self.set_status("Thinking", "thinking")
+            self.set_status(
+                "Reading the project" if plan.intent == "revise" else "Thinking",
+                "thinking",
+            )
 
     def on_instant(self, reply: str) -> None:
         if getattr(self, "_closing", False):
@@ -1277,7 +1343,8 @@ class BettoWindow(QWidget):
                 self._warmup.stop()
             self.typing.stop()
             self.typing_row.hide()
-            self.set_status("Replying", "thinking")
+            intent = self.current_plan.intent if self.current_plan else "chat"
+            self.set_status(self.WORKING.get(intent, "Replying"), "thinking")
             self.active_bubble = self.add_message("", "assistant")
             self.active_bubble.begin_streaming()
             plan = self.current_plan
@@ -1344,6 +1411,7 @@ class BettoWindow(QWidget):
             )
             if self.active_bubble is not None:
                 self._offer_retry(self.active_bubble.row)
+                self.active_bubble.row.offer_save_all(self._worth_a_folder(self._buffer))
         elif (
             not stopped
             and self.active_bubble is None
@@ -1413,6 +1481,8 @@ class BettoWindow(QWidget):
         # to Loading, for a model that was never being loaded.
         if hasattr(self, "_warmup"):
             self._warmup.stop()
+        self._elapsed_timer.stop()
+        self._working_label = ""
         if self.thread is not None:
             # Don't wait() here — that blocks the UI thread until the worker's
             # event loop actually exits, which is exactly the freeze we're
@@ -1556,16 +1626,69 @@ class BettoWindow(QWidget):
         if getattr(self, "_closing", False):
             return
         for item in written:
-            card = FileCard(item, self.palette_)
+            card = FileCard(item, self.palette_, editor=files.editor_name())
             card.fit_to(self._available_width())
             card.open_requested.connect(self.open_written)
             card.reveal_requested.connect(self.reveal_written)
+            card.preview_requested.connect(self.preview_written)
             self.transcript_layout.insertWidget(
                 self.transcript_layout.count() - 2, card
             )
             motion.fade_in(card, DURATION["fast"])
         self.refresh_files()
         QTimer.singleShot(10, self.scroll_to_bottom)
+
+    @staticmethod
+    def _worth_a_folder(text: str) -> bool:
+        """Whether a reply holds several files that were never written out."""
+        if "Made **" in text or "Updated **" in text or "Saved **" in text:
+            return False  # already on disk
+        return len(files.extract(text)) >= 2
+
+    def on_save_all(self, row) -> None:
+        """Every code block in one reply, as one linked folder.
+
+        Saving them one at a time is what produced a page asking for
+        `script.js` beside a file called `snippet.js`.
+        """
+        if self.thread is not None:
+            self.flash_status("Wait for the reply to finish", "offline", 2000)
+            return
+        text = row.bubble.text()
+        thread = QThread()
+        keep_alive(thread)
+        job = Job(lambda: (self.engine.collect_project("", source=text),
+                           list(self.engine.written)))
+        job.moveToThread(thread)
+        self._jobs.add(job)
+
+        def finished(result) -> None:
+            self._jobs.discard(job)
+            thread.quit()
+            if self._closing:
+                return
+            reply, written = result
+            if written:
+                row.offer_save_all(False)
+                self.on_files_written(written)
+            bubble = self.add_message(reply, "assistant")
+            bubble.row.set_source("built-in", local=True, detail="saved as a folder")
+            self.persist("assistant", reply)
+            self.refresh_sidebar()
+
+        def broke(message: str) -> None:
+            self._jobs.discard(job)
+            thread.quit()
+            if not self._closing:
+                self.add_message(f"Could not save those: {message}", "system")
+
+        thread.started.connect(job.run)
+        job.done.connect(finished)
+        job.failed.connect(broke)
+        thread.finished.connect(job.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self.flash_status("Saving as a folder")
+        thread.start()
 
     def on_save_block(self, code: str, language: str) -> None:
         """The Save button on a code block, for anything Betto said earlier."""
@@ -1585,9 +1708,13 @@ class BettoWindow(QWidget):
     def reveal_written(self, written) -> None:
         self._file_action(files.reveal, written)
 
-    def _file_action(self, action, written) -> None:
+    def preview_written(self, written) -> None:
+        """Show the page in the browser - the project's index.html, or the file."""
+        self._file_action(files.preview, written, written.entry)
+
+    def _file_action(self, action, written, target=None) -> None:
         try:
-            message = action(written.path)
+            message = action(target or written.path)
         except files.FileRefused as refusal:
             self.add_message(str(refusal), "system")
             # It may have been deleted outside Betto; stop listing it.

@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-VERSION = "2.1.0"
+VERSION = "2.3.0"
 
 # Everything Betto keeps lives here, and nowhere else:
 #
@@ -43,6 +43,18 @@ class Config:
     # Windows the default action for .py and .js is to run them.
     editor: str | None = None
     write_files: bool = True
+    # Sampling temperature when the reply is code or a file. Ollama's
+    # default of 0.8 is tuned for conversation; for code it buys variety
+    # nobody asked for and the occasional invented function. Lower is duller
+    # and more often correct.
+    code_temperature: float = 0.3
+    # Context for the coding model. Changing a project means sending its
+    # files *and* getting them back, which does not fit in 4096: the chess
+    # site alone is about 2,500 tokens each way. Measured on this machine,
+    # qwen2.5-coder:7b at 8192 costs 0.4 GB more than at 4096 and no speed.
+    # Every request to the coding model uses this size, so Ollama never has
+    # to reload it between a question and a file.
+    code_num_ctx: int = 8192
 
     # ── look ─────────────────────────────────────────────────────────────
     # The lit background. 0 turns it off, 1 is the designed level; higher
@@ -103,6 +115,9 @@ class Config:
         "request is unclear, ask one short question instead of declining.\n\n"
         "When he asks for a file, a script or a note, you write the whole "
         "thing - no placeholders, no '...', no 'rest of the code here'.\n\n"
+        "If a word looks misspelt, say what you take it to mean and answer "
+        "that. If you do not recognise a term, say so - never invent a "
+        "meaning for it.\n\n"
         "Write plainly and get to the point. Skip preamble like 'Certainly!' "
         "and skip closing offers of further help. Being brief means cutting "
         "filler, not cutting substance: when the answer is code or an "

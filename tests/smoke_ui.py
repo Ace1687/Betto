@@ -27,6 +27,14 @@ config.use_llm_router = False
 config.files_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-out-"))
 config.notes_dir = pathlib.Path(tempfile.mkdtemp(prefix="betto-notes-"))
 
+# Second layer: even if something sets those back to None, "the Desktop"
+# is a temporary folder as far as this process can tell.
+import files as _files
+
+_fake_desktop = pathlib.Path(tempfile.mkdtemp(prefix="betto-smoke-desktop-"))
+(_fake_desktop / "BettoVault").mkdir()
+_files._desktop = lambda: _fake_desktop
+
 from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PyQt6.QtGui import QEnterEvent
 from PyQt6.QtWidgets import QApplication, QWidget
@@ -50,7 +58,7 @@ REPLY = (
 )
 
 
-def stream_reply(messages, model=None, think=None, cancel=None):
+def stream_reply(messages, model=None, think=None, cancel=None, options=None):
     for word in REPLY.split(" "):
         if cancel is not None and cancel.is_set():
             return

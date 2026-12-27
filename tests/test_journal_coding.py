@@ -85,8 +85,8 @@ class EngineRecords(unittest.TestCase):
 
     def tearDown(self):
         llm.stream_chat = self._real
-        config.files_dir = None
-        config.notes_dir = None
+        config.files_dir = support.FILES_DIR
+        config.notes_dir = support.NOTES_DIR
 
     def test_writing_a_file_is_recorded_with_where(self):
         llm.stream_chat = FakeStream(

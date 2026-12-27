@@ -56,14 +56,20 @@ _CODE_CONTEXT = re.compile(
     re.I,
 )
 
-# Asking for "a website" means HTML and CSS, whatever else was said.
+# Asking for a page means HTML and CSS, whatever else was said.
 BUNDLES = {
     "html": ["html", "css"],
 }
 
+# Asking for a *website* means all three. JavaScript used to be left out,
+# so a site was written with the house rules for two of its three files.
+WEBSITE = ["html", "css", "javascript"]
+
 # Not bare "site": "which site has the exam timetable" is not a request to
 # build one.
-_WEB = re.compile(r"\b(website|web ?page|landing page)\b", re.I)
+_WEB = re.compile(
+    r"\b(website|web ?site|web ?page|landing page|home ?page|web ?app)\b", re.I
+)
 
 # Two packs is the ceiling. Each one is maybe 150 tokens, and they are
 # competing with the conversation for a 4096-token window.
@@ -84,8 +90,8 @@ def detect(text: str) -> list[str]:
             if re.search(pattern, text, re.I) and language not in found:
                 found.append(language)
 
-    if _WEB.search(text):
-        for language in ("html", "css"):
+    if is_web(text):
+        for language in WEBSITE:
             if language not in found:
                 found.append(language)
 
@@ -112,9 +118,57 @@ def reload() -> None:
     pack.cache_clear()
 
 
-def guidance(text: str, limit: int = MAX_PACKS) -> str:
+# "Site" or "page" on their own are ordinary words; beside a verb for making
+# something they are a website. "okay try making a calculater site" matched
+# neither pattern here - the verb was "making", the noun was "site" - so the
+# first real request for a website after the feature shipped was answered in
+# the chat and nothing was written.
+_MAKE_SITE = re.compile(
+    r"\b(writ(e|ing)|creat(e|ing)|mak(e|ing)|generat(e|ing)|build(ing)?|"
+    r"design(ing)?|cod(e|ing))\b[^.?!]{0,60}\b(site|page)\b",
+    re.I,
+)
+
+
+def is_web(text: str) -> bool:
+    """Whether this is a request for a website rather than a single file."""
+    return bool(_WEB.search(text) or _MAKE_SITE.search(text))
+
+
+def languages_of(names: list[str]) -> list[str]:
+    """The languages a set of files is written in, for choosing house rules."""
+    by_suffix = {
+        ".html": "html", ".htm": "html", ".css": "css", ".scss": "css",
+        ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
+        ".py": "python", ".cpp": "cpp", ".hpp": "cpp", ".ino": "cpp", ".c": "cpp",
+    }
+    found: list[str] = []
+    for name in names:
+        language = by_suffix.get("." + name.rsplit(".", 1)[-1].lower())
+        if language and language not in found:
+            found.append(language)
+    return found
+
+
+def guidance_for(languages: list[str], limit: int = 3) -> str:
+    packs = [p for p in (pack(name) for name in languages[:limit]) if p]
+    if not packs:
+        return ""
+    return (
+        "House rules for this codebase. Follow them over your own defaults:\n\n"
+        + "\n\n".join(packs)
+    )
+
+
+def guidance(text: str, limit: int | None = None) -> str:
     """House rules for whatever languages this request is about."""
-    packs = [pack(language) for language in detect(text)[:limit]]
+    if limit is None:
+        # A website is three files in three languages; it gets all three.
+        limit = len(WEBSITE) if is_web(text) else MAX_PACKS
+    languages = detect(text)
+    if is_web(text):
+        languages = WEBSITE + [name for name in languages if name not in WEBSITE]
+    packs = [pack(language) for language in languages[:limit]]
     packs = [p for p in packs if p]
     if not packs:
         return ""

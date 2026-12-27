@@ -66,6 +66,12 @@ _PATHS = {
         'L7 20.6v-3.2H4.5a1.6 1.6 0 0 1-1.6-1.6v-9a1.6 1.6 0 0 1 1.6-1.6Z" '
         'stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/>'
     ),
+    "globe": (
+        '<circle cx="12" cy="12" r="8.6" stroke="currentColor" stroke-width="1.6" fill="none"/>'
+        '<path d="M3.4 12h17.2M12 3.4c2.6 2.4 3.9 5.3 3.9 8.6s-1.3 6.2-3.9 8.6'
+        'c-2.6-2.4-3.9-5.3-3.9-8.6s1.3-6.2 3.9-8.6Z" '
+        'stroke="currentColor" stroke-width="1.6" fill="none"/>'
+    ),
     "plus": (
         '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" '
         'stroke-linecap="round" fill="none"/>'

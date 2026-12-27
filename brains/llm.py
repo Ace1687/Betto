@@ -116,6 +116,7 @@ def stream_chat(
     model: str | None = None,
     think: bool | None = None,
     cancel: threading.Event | None = None,
+    options: dict | None = None,
 ) -> Iterator[str]:
     """Yield reply tokens as Ollama produces them.
 
@@ -128,7 +129,7 @@ def stream_chat(
     try:
         response = requests.post(
             f"{config.ollama_url}/api/chat",
-            json=_payload(messages, True, model, think=think),
+            json=_payload(messages, True, model, options=options, think=think),
             timeout=config.timeout,
             stream=True,
         )

@@ -480,6 +480,7 @@ class MessageRow(QWidget):
     """
 
     regenerate = pyqtSignal()
+    save_all = pyqtSignal()
 
     def __init__(self, bubble: ChatBubble, role: str, parent=None):
         super().__init__(parent)
@@ -488,6 +489,8 @@ class MessageRow(QWidget):
         self.source_label: QLabel | None = None
         self.copy_btn: QPushButton | None = None
         self.regen_btn: QPushButton | None = None
+        self.folder_btn: QPushButton | None = None
+        self._can_save_all = False
         self.time_label: QLabel | None = None
         self._hover_widgets: list[QWidget] = []
         self._can_retry = False
@@ -526,6 +529,16 @@ class MessageRow(QWidget):
                 self.regen_btn.clicked.connect(lambda: self.regenerate.emit())
                 self.regen_btn.hide()
                 footer.addWidget(self.regen_btn)
+
+                self.folder_btn = QPushButton("Save as folder")
+                self.folder_btn.setObjectName("msgAction")
+                self.folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.folder_btn.setToolTip(
+                    "Put every code block in this reply into one folder, linked together"
+                )
+                self.folder_btn.clicked.connect(lambda: self.save_all.emit())
+                self.folder_btn.hide()
+                footer.addWidget(self.folder_btn)
                 # Retry joins the hover set only on the one row it can act
                 # on - see set_can_retry.
                 self._hover_widgets += [self.copy_btn]
@@ -600,6 +613,20 @@ class MessageRow(QWidget):
             if self.regen_btn in self._hover_widgets:
                 self._hover_widgets.remove(self.regen_btn)
             self.regen_btn.hide()
+
+    def offer_save_all(self, offered: bool) -> None:
+        """Show "Save as folder" on a reply that holds several files."""
+        if self.folder_btn is None or offered == self._can_save_all:
+            return
+        self._can_save_all = offered
+        if offered:
+            retain_when_hidden(self.folder_btn)
+            self._hover_widgets.append(self.folder_btn)
+            self.folder_btn.setVisible(self.underMouse())
+        else:
+            if self.folder_btn in self._hover_widgets:
+                self._hover_widgets.remove(self.folder_btn)
+            self.folder_btn.hide()
 
     def set_source(self, name: str, local: bool = True, detail: str = "") -> None:
         """Name the brain that produced this reply, and why it was picked."""
@@ -992,10 +1019,12 @@ class FileCard(HoverCard):
 
     open_requested = pyqtSignal(object)
     reveal_requested = pyqtSignal(object)
+    preview_requested = pyqtSignal(object)
 
-    def __init__(self, written, palette: Palette, parent=None):
+    def __init__(self, written, palette: Palette, parent=None, editor: str = "your editor"):
         super().__init__(palette, parent)
         self.written = written
+        self._project = bool(getattr(written, "is_project", False))
 
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 10, 10, 10)
@@ -1007,7 +1036,7 @@ class FileCard(HoverCard):
 
         column = QVBoxLayout()
         column.setSpacing(1)
-        self.name_label = QLabel(written.name)
+        self.name_label = QLabel(written.name + ("/" if self._project else ""))
         self.name_label.setObjectName("fileName")
         self.meta_label = QLabel(self._meta())
         self.meta_label.setObjectName("fileMeta")
@@ -1016,10 +1045,26 @@ class FileCard(HoverCard):
         column.addWidget(self.meta_label)
         row.addLayout(column, 1)
 
+        # A page can be looked at, which is the first thing anyone wants to
+        # do with a website they just asked for.
+        self.preview_btn: QPushButton | None = None
+        if getattr(written, "entry", None) is not None:
+            self.preview_btn = QPushButton("Preview")
+            self.preview_btn.setObjectName("fileAction")
+            self.preview_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.preview_btn.setToolTip("Open the page in your browser")
+            self.preview_btn.clicked.connect(
+                lambda: self.preview_requested.emit(self.written)
+            )
+            row.addWidget(self.preview_btn, 0, Qt.AlignmentFlag.AlignTop)
+
         self.open_btn = QPushButton("Open")
         self.open_btn.setObjectName("fileAction")
         self.open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.open_btn.setToolTip("Open in your editor")
+        self.open_btn.setToolTip(
+            f"Open the whole folder in {editor}" if self._project
+            else f"Open in {editor}"
+        )
         self.open_btn.clicked.connect(lambda: self.open_requested.emit(self.written))
         row.addWidget(self.open_btn, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -1037,11 +1082,14 @@ class FileCard(HoverCard):
         size = self.written.size
         shown = f"{size:,} bytes" if size < 10_000 else f"{size / 1024:.0f} KB"
         where = "vault Inbox" if self.written.is_note else "Betto files"
+        if self._project:
+            return f"{', '.join(self.written.listing)} \u00b7 {shown} \u00b7 {where}"
         return f"{shown} \u00b7 {where}"
 
     def apply_palette(self, p: Palette) -> None:
         self.palette_ = p
-        self.glyph.setPixmap(icons.icon("file", p.primary, 20).pixmap(20, 20))
+        glyph = "folder" if self._project else "file"
+        self.glyph.setPixmap(icons.icon(glyph, p.primary, 20).pixmap(20, 20))
         self.update()
 
     def refresh(self) -> None:
@@ -1070,9 +1118,12 @@ class FileRow(HoverCard):
     def __init__(self, written, palette: Palette, parent=None):
         super().__init__(palette, parent)
         self.written = written
+        self._project = bool(getattr(written, "is_project", False))
         self.make_pressable()
-        self.setAccessibleName(f"Open file {written.name}")
-        self._name = written.name
+        self.setAccessibleName(
+            f"Open {'project' if self._project else 'file'} {written.name}"
+        )
+        self._name = written.name + ("/" if self._project else "")
 
         row = QHBoxLayout(self)
         row.setContentsMargins(10, 6, 7, 6)
@@ -1091,7 +1142,8 @@ class FileRow(HoverCard):
 
     def apply_palette(self, p: Palette) -> None:
         self.palette_ = p
-        self.glyph.setPixmap(icons.icon("file", p.text_faint, 14).pixmap(14, 14))
+        glyph = "folder" if self._project else "file"
+        self.glyph.setPixmap(icons.icon(glyph, p.text_faint, 14).pixmap(14, 14))
         self.label.setStyleSheet(f"color:{p.text}; font-size:{TYPE['small']}px;")
         self.update()
 

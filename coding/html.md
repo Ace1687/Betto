@@ -10,5 +10,9 @@
 - Buttons that do something are `<button>`; things that navigate are `<a>`.
 - Put CSS in a `<style>` block or a linked file, never in `style=` attributes.
 - Forms need a `<form>` with a real `method` and `action`, even in a demo.
-- Keep it one self-contained file when he asks for a page, so it opens by
-  double-clicking.
+- A single *page* is one self-contained file, so it opens by double-clicking.
+- It has to work offline. No placeholder-image services, no CDN links, no web
+  fonts. For a picture use an inline `<svg>`, a CSS shape or an emoji.
+- A *website* is a folder: `index.html`, `style.css`, `script.js`, linked with
+  relative paths (`href="style.css"`, `src="script.js"` with `defer`). Never
+  a leading slash - it has to work opened straight from the folder.

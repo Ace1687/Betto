@@ -100,13 +100,107 @@ _NOT_SOFTWARE = re.compile(
     re.I,
 )
 
+# "Build me a website" is a request for files. It used to be routed as
+# conversation: the code arrived in the chat and nothing was written, so the
+# site only existed if you pressed Save on each block and wired them together
+# yourself.
+_BUILD_SITE = re.compile(
+    r"\b(writ(e|ing)|creat(e|ing)|mak(e|ing)|generat(e|ing)|build(ing)?|"
+    r"design(ing)?|cod(e|ing))\b[^.?!]{0,60}"
+    r"\b(website|web ?site|site|web ?page|page|landing page|home ?page|web ?app)\b",
+    re.I,
+)
+
+# "Put them into a folder." Nothing to write - the code is already in the
+# conversation - so this is done on the spot, without the model. It used to
+# reach the small classifier, which called it a to-do item, and the reply was
+# the task manager's usage line.
+_COLLECT = re.compile(
+    r"\b(put|move|save|place|collect|store|organi[sz]e|gather)\b[^.?!]{0,50}"
+    r"\b(in|into|to|inside|as)\b[^.?!]{0,40}\b(folder|project|directory)\b"
+    r"|\bmake\b[^.?!]{0,30}\b(folder|project)\b[^.?!]{0,40}"
+    r"\b(them|those|these|it|that|the files|the code)\b",
+    re.I,
+)
+
+# A complaint about, or a change to, something that already exists.
+_BROKEN = re.compile(
+    r"\b(doe?s?n'?t|dose?n'?t|don'?t|dosent|donsent|not|isn'?t|won'?t|never|cant|can'?t|stopped)\b"
+    r"[^.?!]{0,25}\b(work\w*|function\w*|load\w*|open\w*|run\w*|show\w*|"
+    r"display\w*|respond\w*|do anything|click\w*|mov\w*|start\w*)\b"
+    r"|\b(is|it'?s|its|still|looks?|seems?)\s+(broken|wrong|buggy|incomplete|unfinished|empty|blank)\b"
+    r"|\bnothing happens\b|\bhas (a |some )?(bug|error|problem|issue)s?\b",
+    re.I,
+)
+_MORE_WORK = re.compile(
+    r"\b(needs?|requires?|could use|wants?)\b[^.?!]{0,25}"
+    r"\b(work|fixing|fixes|changes?|improv\w+|polish|finishing|attention)\b",
+    re.I,
+)
+_CHANGE = re.compile(
+    r"^\s*(ok(ay)?[, ]+|now[, ]+|please[, ]+|can you[, ]+|could you[, ]+)*"
+    r"(fix|repair|debug|improve|finish|complete|continue|update|change|edit|"
+    r"modify|rework|redo|polish|add|remove|delete|replace|make|give|turn)\b",
+    re.I,
+)
+# What a change has to point at before it counts as "that project".
+_REFERS = re.compile(
+    r"\b(it|this|that|them|those|the (site|website|page|app|game|code|files?|"
+    r"project|script|style\w*|buttons?|board|display|layout|colou?rs?|background))\b",
+    re.I,
+)
+# ...and what makes it a request for something new instead.
+_NEW_THING = re.compile(
+    r"\b(a|an|another|new)\s+(\w+\s+){0,3}"
+    r"(website|web ?site|site|web ?page|page|app|game|calculator|script|program|file|note)\b",
+    re.I,
+)
+_HAS_CODE = re.compile(r"```|Traceback \(most recent call last\)")
+
+
+def wants_collecting(text: str) -> bool:
+    return bool(_COLLECT.search(text))
+
+
+def wants_revision(text: str) -> str:
+    """Whether a message is about changing an existing project.
+
+    Returns "" for no, "named" when it only counts if the message names a
+    project, and "refers" when it also points at "it" or "the site" and so
+    can mean the project just worked on. Pasted code or a traceback is never
+    a revision: that is a question about the code in the message.
+    """
+    if _HAS_CODE.search(text) or _ASKING.search(text) and not _BROKEN.search(text):
+        return ""
+    if _NEW_THING.search(text) and not _BROKEN.search(text) and not _MORE_WORK.search(text):
+        return ""
+    if not (_BROKEN.search(text) or _MORE_WORK.search(text) or _CHANGE.search(text)):
+        return ""
+    return "refers" if _REFERS.search(text) else "named"
+
+
+# What a to-do command looks like. The classifier's "todo" is only believed
+# when the message has this shape; "put then into a folder" does not.
+_TASK_SHAPE = re.compile(
+    r"\btasks?\b|\bto-?do\b|\bon my (list|plate)\b|\bremind(er)?s?\b"
+    r"|^\s*(done|complete|finish|delete|remove)\s+#?\d+\b",
+    re.I,
+)
+
+# ...unless it is a question about how, which wants an explanation.
+_ASKING = re.compile(
+    r"^\s*(how|what|why|when|where|which|who|should|is|are|does|do i|can i|"
+    r"could i|explain|tell me)\b",
+    re.I,
+)
+
 # A file request that wants words rather than code.
 _WANTS_PROSE = re.compile(
     r"\b(note|notes|summary|summarise|summarize|outline|essay|letter|plan|checklist|markdown|readme|documentation|docs|report)\b",
     re.I,
 )
 
-INTENTS = ("task", "memory", "search", "tool", "file", "chat")
+INTENTS = ("task", "memory", "search", "tool", "file", "collect", "revise", "chat")
 
 # Signals that a request is about code, used when the model is unavailable.
 _CODE_HINTS = re.compile(
@@ -133,6 +227,10 @@ def route(text: str) -> str:
 
 def _regex_intent(text: str) -> str | None:
     lower = _NOT_SOFTWARE.sub(" ", text.lower())
+    if _COLLECT.search(lower) and not _ASKING.search(lower):
+        return "collect"
+    if _BUILD_SITE.search(lower) and not _ASKING.search(lower):
+        return "file"
     for intent, patterns in _RULES:
         if intent == "memory" and _NOT_A_MEMORY_COMMAND.search(lower):
             # Unless it's the recall question, which is a command.
@@ -263,7 +361,7 @@ _NEEDS_WEB = re.compile(r"\b(latest|current|today|right now|news|release[ds]?)\b
 def classify(text: str) -> Decision:
     """Intent + task kind for a message."""
     fast = _regex_intent(text)
-    if fast in ("task", "memory", "tool"):
+    if fast in ("task", "memory", "tool", "collect"):
         # Unambiguous and cheap to act on — no model call needed.
         return Decision(fast, "quick", "regex")
     if fast == "file":
@@ -300,4 +398,9 @@ def classify(text: str) -> Decision:
         return Decision(fast or "chat", _heuristic_kind(text), "fallback:bad-json")
 
     intent, kind = parsed
+    if intent == "task" and not _TASK_SHAPE.search(text):
+        # The 0.8B model calls anything phrased as an instruction a to-do.
+        # Acted on, that is the task manager's usage line in answer to an
+        # ordinary request.
+        intent = "chat"
     return Decision(intent, kind, "model")

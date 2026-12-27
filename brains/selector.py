@@ -72,8 +72,16 @@ def choose(kind: str, fallback: str) -> Choice:
         name = _match(prefix, installed)
         if name:
             best = best or name
-            if name in resident:
+            # For work where the model matters, only the *best* one is taken
+            # on the strength of being loaded. This loop used to return the
+            # first resident model anywhere in the list, so a website asked
+            # for straight after a chat was written by the chat model - it
+            # was warm, and it was second on the list. The header of this
+            # file said code justifies a load; the code did not agree.
+            if name in resident and (kind not in WORTH_A_LOAD or name == best):
                 return Choice(name, kind, f"best for {kind}, already loaded", True)
+            if kind in WORTH_A_LOAD:
+                break
 
     if best is None:
         return Choice(fallback, kind, "no preferred model installed", fallback in resident)
