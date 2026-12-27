@@ -4,4 +4,9 @@ __pycache__/
 venv/
 *.db
 .env
-screenshots/
+/screenshots/
+
+# local tool settings and personal files
+.claude/
+*.log
+*.bundle
